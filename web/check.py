@@ -24,6 +24,21 @@ def exercise(page: Page) -> None:
     original = compare(before.input_value(), after.input_value())
     assert output.text_content() == original.render()
 
+    # Include both native scrollbars. A paint layer with a larger viewport
+    # would stop scrolling before the caret reaches the last character.
+    before.fill(json.dumps(["abcdefgh" * 20] * 120, indent=2))
+    before.evaluate(
+        "e => { e.scrollTop = e.scrollHeight; e.scrollLeft = e.scrollWidth }"
+    )
+    page.locator("#counts strong").wait_for()
+    positions = page.locator("#before-panel .editor").evaluate(
+        "e => Array.from(e.children, el => [el.scrollTop, el.scrollLeft])"
+    )
+    lines, paint, caret = positions
+    assert caret[0] > 0 and caret[1] > 0
+    assert paint == caret and lines[0] == caret[0], positions
+    page.locator("#restore").click()
+
     def tab(fmt: str) -> None:
         page.locator(f'[data-format="{fmt}"]').click()
         page.locator("#counts strong").wait_for()
@@ -118,7 +133,9 @@ def main() -> None:
         route.fulfill(path=target, content_type=mime)
 
     with sync_playwright() as playwright:
-        browser = playwright.chromium.launch(executable_path=args.browser_path)
+        browser = playwright.chromium.launch(
+            executable_path=args.browser_path, ignore_default_args=["--hide-scrollbars"]
+        )
         page = browser.new_page(viewport={"width": 1186, "height": 741})
         page.on("pageerror", lambda exc: errors.append(str(exc)))
         page.context.route("**/*", serve)

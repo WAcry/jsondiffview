@@ -69,6 +69,15 @@ export function attachEditor(panel, onChange, copy, onFiles) {
     paint.scrollLeft = input.scrollLeft
   }
 
+  // Native scrollbars can occupy part of the textarea. Match its actual
+  // viewport so the caret and painted text stay aligned at both extremes.
+  function sizeLayers() {
+    paint.style.width = input.clientWidth + "px"
+    lines.style.height = paint.style.height = input.clientHeight + "px"
+    scroll()
+  }
+  new ResizeObserver(sizeLayers).observe(input)
+
   function refresh() {
     error.hidden = true
     filename.textContent = name && edited ? name + " *" : name
@@ -81,7 +90,7 @@ export function attachEditor(panel, onChange, copy, onFiles) {
     if (raw) paint.replaceChildren()
     else paintJSON(paint, text)
     lines.textContent = count > 50_000 ? "" : Array.from({ length: count }, (_, i) => i + 1).join("\n")
-    scroll()
+    sizeLayers()
   }
 
   function set(text, original = "", changed = false) {
