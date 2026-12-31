@@ -69,7 +69,6 @@ TEST_FILES = {
     "tests/fixtures/review_before.json",
     "tests/integration/test_cli.py",
     "tests/integration/test_streams.py",
-    "tests/integration/test_workflow_policy.py",
     "tests/unit/test_api.py",
     "tests/unit/test_array_alignment.py",
     "tests/unit/test_corpus.py",

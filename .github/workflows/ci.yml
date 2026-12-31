@@ -32,7 +32,9 @@ jobs:
       - run: uv run --locked ruff check .
       - run: uv run --locked ruff format --check .
       - run: uv run --locked mypy src tests scripts
-      - run: uv run --locked pytest -q tests/integration/test_workflow_policy.py
+      - run: uv run --locked pytest -q scripts/tests/test_workflow_policy.py
+      - name: Check playground module syntax
+        run: for source in web/*.js; do node --input-type=module --check < "$source"; done
 
   tests:
     name: ${{ matrix.os }} / Python ${{ matrix.python }}
@@ -77,6 +79,12 @@ jobs:
           uvx --from twine==7.0.0 --with packaging==26.2
           twine check --strict dist/*.whl dist/*.tar.gz
       - run: uv run --locked python scripts/validate_artifacts.py dist --rebuild-sdist
+      - name: Run the tests shipped in the source archive
+        run: |
+          mkdir "$RUNNER_TEMP/source"
+          tar -xzf dist/*.tar.gz --strip-components=1 -C "$RUNNER_TEMP/source"
+          cd "$RUNNER_TEMP/source"
+          uv run --locked --no-default-groups --group test pytest -q
 
   clean-wheel:
     name: Clean wheel / ${{ matrix.os }} / Python ${{ matrix.python }}

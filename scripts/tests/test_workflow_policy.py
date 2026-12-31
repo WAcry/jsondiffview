@@ -13,11 +13,6 @@ PUBLISH_ACTION = "pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61
 def test_github_workflows_isolate_the_exact_publish_surface() -> None:
     root = Path(__file__).parents[2]
     workflows = root / ".github" / "workflows"
-    if not workflows.exists():
-        # Workflows are deliberately excluded from the source distribution.
-        assert (root / "PKG-INFO").is_file()
-        return
-
     files = {
         path.name: path.read_text(encoding="utf-8")
         for path in workflows.glob("*")
