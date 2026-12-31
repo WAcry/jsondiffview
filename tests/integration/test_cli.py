@@ -16,10 +16,11 @@ from importlib.metadata import version as distribution_version
 from pathlib import Path
 from typing import Any, BinaryIO
 
+import click
 import pytest
 
 import jsondiffview
-from jsondiffview import cli
+from jsondiffview import cli, streams
 from jsondiffview.model import ColorMode, OutputError
 from jsondiffview.parser import CONTAINER_DEPTH_LIMIT, DECIMAL_LEXEME_LIMIT
 
@@ -61,15 +62,15 @@ def test_project_metadata_exposes_only_current_identity() -> None:
     )
 
     assert metadata["project"]["name"] == "jsondiffview"
-    assert metadata["project"]["version"] == "3.1.0"
+    assert metadata["project"]["version"].startswith("4.")
     assert metadata["project"]["license"] == "MIT"
     assert metadata["project"]["license-files"] == ["LICENSE"]
     assert metadata["project"]["import-names"] == ["jsondiffview"]
     assert metadata["project"]["scripts"] == {"jdv": "jsondiffview.cli:main"}
     assert metadata["project"]["dependencies"] == [
-        "click>=8.4.2,<8.5",
-        "regex==2026.6.28",
-        "wcwidth==0.8.2",
+        "click>=8.5.1,<8.6",
+        "regex==2026.12.32",
+        "wcwidth==0.9.7",
     ]
     assert metadata["tool"]["hatch"]["build"]["targets"]["wheel"]["packages"] == [
         "src/jsondiffview"
@@ -120,14 +121,27 @@ def test_readme_uses_public_screenshot_url() -> None:
 
     assert readme.count(screenshot_markdown) == 1
     assert readme.count("jdv-review.png") == 1
-    assert (
-        readme.index("The output is annotated review text")
-        < readme.index(screenshot_markdown)
-        < readme.index("> The package published on PyPI")
-    )
+    assert "https://wacry.github.io/jsondiffview/" in readme
+    assert "https://github.com/WAcry/jsondiffview/tree/main/playground" in readme
     assert hashlib.sha256(screenshot.read_bytes()).hexdigest() == (
-        "a9afbbd91e16f750fa6e7bdf2e78b9d940826715451cee79702d9c36d1dbb281"
+        "08dc7b7dd800bc0f1e09cf1c4b71709601ea55b0efee132f4901cb353ef248ad"
     )
+
+
+def test_playground_examples_match_installed_commands() -> None:
+    playground = Path(__file__).parents[2] / "playground"
+    docs = (playground / "README.md").read_text(encoding="utf-8")
+    pair = ["deploy-before.json", "deploy-after.json"]
+    for fmt in ("paths", "stat"):
+        result = run_module(["-f", fmt, *pair], cwd=playground)
+        assert result.returncode == 1 and not result.stderr
+        assert f"```text\n{result.stdout.decode()}```" in docs
+    example = docs.split("```json\n", 1)[1].split("```", 1)[0]
+    page = run_module(
+        ["-f", "json", "--offset", "1", "--limit", "1", *pair], cwd=playground
+    )
+    assert page.returncode == 1 and not page.stderr
+    assert json.loads(page.stdout) == json.loads(example)
 
 
 def test_authored_and_installed_versions_agree() -> None:
@@ -135,12 +149,13 @@ def test_authored_and_installed_versions_agree() -> None:
     metadata = tomllib.loads(
         (project_root / "pyproject.toml").read_text(encoding="utf-8")
     )
-    assert metadata["project"]["version"] == "3.1.0"
-    assert distribution_version("jsondiffview") == "3.1.0"
-    assert jsondiffview.__version__ == "3.1.0"
-    assert (project_root / "uv.lock").read_text(encoding="utf-8").count(
-        'name = "jsondiffview"\nversion = "3.1.0"'
-    ) == 1
+    version = metadata["project"]["version"]
+    assert distribution_version("jsondiffview") == version
+    assert jsondiffview.__version__ == version
+    lock = tomllib.loads((project_root / "uv.lock").read_text(encoding="utf-8"))
+    assert [p["version"] for p in lock["package"] if p["name"] == "jsondiffview"] == [
+        version
+    ]
 
 
 def test_equal_and_quiet_stream_status_contract(tmp_path: Path) -> None:
@@ -417,7 +432,7 @@ def test_color_policy(
         def isatty(self) -> bool:
             return tty
 
-    assert cli.color_enabled(mode, Stream(), {"NO_COLOR": no_color}) is expected
+    assert streams.color_enabled(mode, Stream(), {"NO_COLOR": no_color}) is expected
 
 
 def test_color_policy_reports_terminal_probe_failures() -> None:
@@ -426,7 +441,7 @@ def test_color_policy_reports_terminal_probe_failures() -> None:
             raise OSError("closed")
 
     with pytest.raises(OutputError, match="inspect review output"):
-        cli.color_enabled(ColorMode.AUTO, BrokenStream(), {})
+        streams.color_enabled(ColorMode.AUTO, BrokenStream(), {})
 
 
 def test_help_version_and_console_entry_point_do_not_read_inputs() -> None:
@@ -437,13 +452,25 @@ def test_help_version_and_console_entry_point_do_not_read_inputs() -> None:
     assert b"-h, --help" in help_result.stdout
     assert help_result.stderr == b""
     assert version_result.returncode == 0
-    assert version_result.stdout == b"jdv 3.1.0\n"
+    assert version_result.stdout == f"jdv {jsondiffview.__version__}\n".encode()
     assert version_result.stderr == b""
 
-    readme = (Path(__file__).parents[2] / "README.md").read_text(encoding="utf-8")
-    assert f"```text\n{help_result.stdout.decode()}```" in readme
+    for param in cli.command.params:
+        if isinstance(param, click.Option):
+            for option in param.opts:
+                assert option.encode() in help_result.stdout
+    for term in (
+        b"stdin",
+        b"stdout",
+        b"stderr",
+        b"Exit codes",
+        b"jsondiffview/v1",
+        b"jdv -f json --no-values --limit 10 - after.json",
+        b"1  Different. The comparison succeeded.",
+    ):
+        assert term in help_result.stdout
 
-    executable = shutil.which("jdv")
+    executable = shutil.which("jdv", path=str(Path(sys.executable).parent))
     assert executable is not None
     console = subprocess.run(
         [executable, "--version"],
@@ -451,7 +478,7 @@ def test_help_version_and_console_entry_point_do_not_read_inputs() -> None:
         check=False,
     )
     assert console.returncode == 0
-    assert console.stdout == b"jdv 3.1.0\n"
+    assert console.stdout == f"jdv {jsondiffview.__version__}\n".encode()
 
 
 def test_double_dash_allows_option_like_paths(tmp_path: Path) -> None:
@@ -478,7 +505,7 @@ class _BrokenStdout(io.StringIO):
 
 def test_windows_einval_pipe_mapping_is_classified_narrowly() -> None:
     error = OSError(errno.EINVAL, "invalid argument")
-    assert cli._is_broken_pipe(error) is (os.name == "nt")
+    assert streams._is_broken_pipe(error) is (os.name == "nt")
 
 
 def test_broken_stdout_pipe_is_silent_status_two(
@@ -523,12 +550,12 @@ def test_equality_notice_write_failure_returns_status_two(
     assert stdout.getvalue() == ""
 
 
-def test_quiet_does_not_suppress_differences_or_errors(tmp_path: Path) -> None:
+def test_quiet_suppresses_both_results_and_preserves_errors(tmp_path: Path) -> None:
     old, new = write_pair(tmp_path, b"1", b"2")
     difference = run_module(["--quiet", str(old), str(new)])
     error = run_module(["--quiet", str(tmp_path / "missing"), str(new)])
     assert difference.returncode == 1
-    assert difference.stdout
+    assert difference.stdout == difference.stderr == b""
     assert error.returncode == 2
     assert error.stderr
 
@@ -567,3 +594,160 @@ def test_zero_width_payload_cannot_expand_cli_output_unboundedly(
     assert result.stderr == b""
     assert len(result.stdout) < 1_000
     assert b"100001 code points omitted" in result.stdout
+
+
+def test_machine_reports_equal_inputs_instead_of_printing_a_notice(
+    tmp_path: Path,
+) -> None:
+    before, after = write_pair(tmp_path, b"1.0", b"1.00")
+    for output in ("json", "stat", "paths"):
+        result = run_module(["-f", output, str(before), str(after)])
+        assert result.returncode == 0
+        assert result.stderr == b""
+        if output == "json":
+            payload = json.loads(result.stdout)
+            assert payload["equal"] is True
+            assert payload["counts"]["total"] == 0
+            assert payload["changes"] == []
+        elif output == "stat":
+            assert (
+                result.stdout
+                == b"0 changes (0 added, 0 removed, 0 modified, 0 moved)\n"
+            )
+        else:
+            assert result.stdout == b""
+
+
+def test_all_reports_use_the_same_matching_and_pagination(tmp_path: Path) -> None:
+    old, new = write_pair(
+        tmp_path,
+        b'{"rows":[{"sku":"one"},{"sku":"two","v":1}],"junk":true}',
+        b'{"rows":[{"sku":"two","v":2},{"sku":"one"}],"junk":false}',
+    )
+    options = ["--at", "/rows", "-k", "sku", "--color", "always", str(old), str(new)]
+    stat = run_module(["-f", "stat", *options])
+    page = ["--offset", "1", "--limit", "1"]
+    paths = run_module(["-f", "paths", *page, *options])
+    data = run_module(["-f", "json", *page, *options])
+    overview = run_module(["-f", "json", "--no-values", *options])
+    for result in (stat, paths, data, overview):
+        assert result.returncode == 1
+        assert result.stderr == b""
+        assert b"\x1b" not in result.stdout
+    assert stat.stdout == b"2 changes (0 added, 0 removed, 1 modified, 1 moved)\n"
+    assert paths.stdout.decode() == (
+        '~ "/rows/1/v" -> "/rows/0/v"\n… 1 omitted (2 total)\n'
+    )
+    assert b"two" not in overview.stdout
+    payload = json.loads(data.stdout)
+    assert payload["changes"][0]["old"] == 1
+    assert payload["changes"][0]["new"] == 2
+    assert payload["omitted"] == payload["offset"] == 1
+    assert json.loads(overview.stdout)["counts"] == payload["counts"]
+    expected = jsondiffview.compare(
+        old.read_bytes(), new.read_bytes(), at="/rows", match_keys=["sku"]
+    )
+    assert expected.to_json(offset=1, limit=1).encode() == data.stdout
+
+
+def test_zero_limit_counts_the_entire_result_without_payloads(tmp_path: Path) -> None:
+    before, after = write_pair(tmp_path, b"{}", b'{"one":null,"two":[3]}')
+    result = run_module(["-f", "json", "--limit", "0", str(before), str(after)])
+    assert result.returncode == 1 and result.stderr == b""
+    payload = json.loads(result.stdout)
+    assert payload["equal"] is False
+    assert payload["counts"]["added"] == payload["omitted"] == 2
+    assert payload["changes"] == []
+
+
+def test_paths_are_absolute_single_line_json_pointers(tmp_path: Path) -> None:
+    before, after = write_pair(tmp_path, b"{}", rb'{"a/\n\u202e~\"":1,"c\ud800":true}')
+    paths = run_module(["-f", "paths", str(before), str(after)])
+    assert paths.returncode == 1
+    assert paths.stdout == b'+ "/a~1\\n\\u202e~0\\""\n+ "/c\\ud800"\n'
+    before, after = write_pair(tmp_path, b"[1]", b'{"0":2}')
+    mixed = run_module(["-f", "paths", "--at", "/0", str(before), str(after)])
+    assert mixed.stdout == b'~ "/0"\n'
+
+
+def test_quiet_only_decodes_selects_and_compares(tmp_path: Path) -> None:
+    old, new = write_pair(
+        tmp_path, b'{"services":[{"ts":0}]}', b'{"services":[{"ts":1}]}'
+    )
+    result = run_module(
+        ["-q", "--ignore", "/services/*/ts", "--at", "/services", str(old), str(new)]
+    )
+    assert result.returncode == 0 and result.stdout == result.stderr == b""
+    code = (
+        "import sys; from jsondiffview.cli import main; "
+        "assert main(sys.argv[1:]) == 1; "
+        "assert not {'regex', 'wcwidth', 'jsondiffview.matching', "
+        "'jsondiffview.render'} & sys.modules.keys()"
+    )
+    probe = subprocess.run(
+        [sys.executable, "-I", "-c", code, "-q", str(old), str(new)],
+        capture_output=True,
+        check=False,
+    )
+    assert probe.returncode == 0, probe.stderr
+    assert probe.stdout == probe.stderr == b""
+
+
+def test_ignore_is_absolute_repeatable_and_applies_to_stdin(tmp_path: Path) -> None:
+    _, after = write_pair(
+        tmp_path, b"null", b'{"rows":[{"n":2,"clock":2}],"trace":false}'
+    )
+    result = run_module(
+        [
+            "-f",
+            "json",
+            "--array-mode",
+            "index",
+            "--ignore",
+            "/rows/*/clock",
+            "--ignore",
+            "/trace",
+            "-",
+            str(after),
+        ],
+        input_bytes=b'{"rows":[{"n":1,"clock":1}],"trace":true}',
+    )
+    assert result.returncode == 1 and result.stderr == b""
+    (change,) = json.loads(result.stdout)["changes"]
+    assert change["kind"] == "modified" and change["new_path"] == "/rows/0/n"
+
+
+@pytest.mark.parametrize(
+    "options",
+    [
+        ["--limit", "1"],
+        ["--offset", "0"],
+        ["--no-values"],
+        ["--quiet", "-f", "stat"],
+        ["--quiet", "-f", "json"],
+        ["-f", "paths", "--no-values"],
+        ["-f", "stat", "-v", "review"],
+        ["-f", "json", "--offset", "-1"],
+        ["-f", "json", "--limit", str(sys.maxsize + 1)],
+        ["--at", "bad"],
+        ["--ignore", "/unknown~2"],
+        ["--ignore", ""],
+        ["--array-mode", "index", "-k", "id"],
+    ],
+)
+def test_unusable_options_fail_before_input_is_read(options: list[str]) -> None:
+    result = run_module([*options, "-", "missing.json"], input_bytes=b"invalid")
+    assert result.returncode == 2 and result.stdout == b""
+    assert result.stderr.startswith(b"jdv: error:")
+    assert all(item not in result.stderr for item in (b"Traceback", b"stdin:"))
+    assert result.stderr.count(b"\n") == 1
+
+
+def test_schema_is_discoverable_without_inputs_and_matches_the_report() -> None:
+    schema = run_module(["--schema"])
+    assert schema.returncode == 0 and schema.stderr == b""
+    assert json.loads(schema.stdout)["properties"]["schema"]["const"] == (
+        "jsondiffview/v1"
+    )
+    empty = run_module([])
+    assert empty.returncode == 2 and b"jdv --help" in empty.stderr

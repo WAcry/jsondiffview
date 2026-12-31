@@ -12,16 +12,22 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import tomllib
 import zipfile
 from email.message import Message
 from email.parser import BytesParser
 from email.policy import default
 from pathlib import Path, PurePosixPath
 
+from packaging.metadata import Metadata
 from readme_renderer import markdown
 
+ROOT = Path(__file__).resolve().parents[1]
+PROJECT = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))[
+    "project"
+]
 NAME = "jsondiffview"
-VERSION = "3.1.0"
+VERSION = PROJECT["version"]
 WHEEL_NAME = f"{NAME}-{VERSION}-py3-none-any.whl"
 SDIST_NAME = f"{NAME}-{VERSION}.tar.gz"
 DIST_INFO = f"{NAME}-{VERSION}.dist-info"
@@ -34,23 +40,27 @@ SCREENSHOT_MARKDOWN = (
     "![Terminal screenshot of jdv reviewing nested JSON changes, moves, "
     f"additions, and removals]({SCREENSHOT_URL})"
 )
-SCREENSHOT_SHA256 = "a9afbbd91e16f750fa6e7bdf2e78b9d940826715451cee79702d9c36d1dbb281"
+SCREENSHOT_SHA256 = "08dc7b7dd800bc0f1e09cf1c4b71709601ea55b0efee132f4901cb353ef248ad"
 PACKAGE_FILES = {
     f"{NAME}/{module}.py"
     for module in (
         "__init__",
         "__main__",
+        "api",
         "cli",
         "color",
         "diff",
         "matching",
         "model",
         "parser",
+        "pointers",
         "render",
+        "report",
+        "streams",
         "strings",
         "terminal",
     )
-}
+} | {f"{NAME}/report.schema.json", f"{NAME}/py.typed"}
 TEST_FILES = {
     "tests/corpus/array_cases.jsonl",
     "tests/corpus/baseline_hashes.jsonl",
@@ -58,13 +68,18 @@ TEST_FILES = {
     "tests/fixtures/review_after.json",
     "tests/fixtures/review_before.json",
     "tests/integration/test_cli.py",
+    "tests/integration/test_streams.py",
     "tests/integration/test_workflow_policy.py",
+    "tests/unit/test_api.py",
+    "tests/unit/test_array_alignment.py",
     "tests/unit/test_corpus.py",
     "tests/unit/test_diff.py",
     "tests/unit/test_matching.py",
     "tests/unit/test_parser.py",
+    "tests/unit/test_pointers.py",
     "tests/unit/test_render.py",
     "tests/unit/test_review_invariants.py",
+    "tests/unit/test_schema.py",
     "tests/unit/test_strings.py",
     "tests/unit/test_v2_migration_regressions.py",
 }
@@ -74,6 +89,8 @@ PLAYGROUND_FILES = {
     "playground/context-before.json",
     "playground/custom-key-after.json",
     "playground/custom-key-before.json",
+    "playground/deploy-after.json",
+    "playground/deploy-before.json",
     "playground/equal.json",
     "playground/invalid-duplicate-key.json",
     SCREENSHOT_PATH,
@@ -91,6 +108,7 @@ SDIST_FILES = (
         "MIGRATING.md",
         "README.md",
         "PKG-INFO",
+        "benchmarks/benchmark_cli.py",
         "benchmarks/benchmark_jsondiffview.py",
         "benchmarks/benchmark_review_invariants.py",
         "pyproject.toml",
@@ -114,14 +132,15 @@ WHEEL_FILES = PACKAGE_FILES | {
 }
 PROJECT_URLS = {
     "Homepage, https://github.com/WAcry/jsondiffview",
+    "Playground, https://wacry.github.io/jsondiffview/",
     "Repository, https://github.com/WAcry/jsondiffview",
     "Issues, https://github.com/WAcry/jsondiffview/issues",
     "Changelog, https://github.com/WAcry/jsondiffview/releases",
 }
 REQUIRES_DIST = {
-    "click<8.5,>=8.4.2",
-    "regex==2026.6.28",
-    "wcwidth==0.8.2",
+    "click<8.6,>=8.5.1",
+    "regex==2026.12.32",
+    "wcwidth==0.9.7",
 }
 CLASSIFIERS = {
     "Development Status :: 5 - Production/Stable",
@@ -133,6 +152,7 @@ CLASSIFIERS = {
     "Programming Language :: Python :: 3.12",
     "Programming Language :: Python :: 3.13",
     "Programming Language :: Python :: 3.14",
+    "Programming Language :: Python :: 3.15",
     "Topic :: Software Development :: Testing",
     "Topic :: Utilities",
 }
@@ -156,7 +176,7 @@ def main() -> int:
     wheel, sdist = _resolve_archives(arguments.dist)
     _validate_wheel(wheel)
     _validate_sdist(sdist)
-    _validate_lock(Path(__file__).resolve().parents[1] / "uv.lock")
+    _validate_lock(ROOT / "uv.lock")
     if arguments.rebuild_sdist:
         _rebuild_sdist(sdist)
     print(f"validated {wheel.name} and {sdist.name}")
@@ -195,6 +215,10 @@ def _validate_wheel(wheel: Path) -> None:
                 f"wheel symlink is not allowed: {info.filename}"
             )
 
+        for name in PACKAGE_FILES:
+            assert archive.read(name) == (ROOT / "src" / name).read_bytes(), (
+                f"wheel member differs from the checked-out source: {name}"
+            )
         metadata = _parse_metadata(archive.read(f"{DIST_INFO}/METADATA"))
         _validate_metadata(metadata)
         wheel_metadata = archive.read(f"{DIST_INFO}/WHEEL").decode("utf-8")
@@ -267,6 +291,12 @@ def _validate_sdist(sdist: Path) -> None:
             for path in relative_files
             for part in PurePosixPath(path).parts
         )
+        for name in SDIST_FILES - {"PKG-INFO"}:
+            member_file = archive.extractfile(f"{root}/{name}")
+            assert member_file is not None
+            assert member_file.read() == (ROOT / name).read_bytes(), (
+                f"sdist member differs from the checked-out source: {name}"
+            )
         screenshot = archive.extractfile(f"{root}/{SCREENSHOT_PATH}")
         assert screenshot is not None
         assert hashlib.sha256(screenshot.read()).hexdigest() == SCREENSHOT_SHA256
@@ -281,7 +311,7 @@ def _validate_metadata(metadata: Message) -> None:
     assert metadata["Name"] == NAME
     assert metadata["Version"] == VERSION
     assert metadata["Summary"] == (
-        "Deterministic, review-oriented strict JSON diffs for humans"
+        "Review strict JSON changes in the terminal or as structured data"
     )
     assert metadata["Author-email"] == ("David Zhang <davidzhang2000@outlook.com>")
     assert metadata["Keywords"] == "cli,diff,json,review,terminal"
@@ -304,23 +334,18 @@ def _validate_metadata(metadata: Message) -> None:
 
 
 def _parse_metadata(data: bytes) -> Message:
+    Metadata.from_email(data, validate=True)
     return BytesParser(policy=default).parsebytes(data)
 
 
 def _validate_lock(lock_path: Path) -> None:
-    text = lock_path.read_text(encoding="utf-8")
-    package_block = 'name = "jsondiffview"\nversion = "3.1.0"'
-    assert package_block in text
-    assert 'name = "regex"\nversion = "2026.6.28"' in text
-    assert 'name = "wcwidth"\nversion = "0.8.2"' in text
-    assert 'name = "packaging"\nversion = "26.2"' in text
-    assert (
-        "packaging-26.2-py3-none-any.whl"
-        '", hash = "sha256:'
-        "5fc45236b9446107ff2415ce77c807cee2862cb6fac22b8a73826d0693b0980e"
-        '"' in text
-    )
-    assert "patiencediff" not in text
+    packages = tomllib.loads(lock_path.read_text(encoding="utf-8"))["package"]
+    locked = {item["name"]: item["version"] for item in packages}
+    assert locked[NAME] == VERSION
+    assert locked["regex"] == "2026.12.32"
+    assert locked["wcwidth"] == "0.9.7"
+    assert locked["click"] == "8.5.1"
+    assert "patiencediff" not in locked
 
 
 def _rebuild_sdist(sdist: Path) -> None:

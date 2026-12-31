@@ -377,7 +377,11 @@ def _reference_stationary(old_indexes: tuple[int, ...]) -> set[int]:
                 candidates.append((values, positions))
     _values, positions = min(
         candidates,
-        key=lambda candidate: (-len(candidate[0]), candidate[0]),
+        key=lambda candidate: (
+            -len(candidate[0]),
+            -sum(old_indexes[p] == p for p in candidate[1]),
+            candidate[0],
+        ),
     )
     return set(positions)
 

@@ -1,11 +1,11 @@
 [build-system]
-requires = ["hatchling>=1.30,<2"]
+requires = ["hatchling>=1.33,<2"]
 build-backend = "hatchling.build"
 
 [project]
 name = "jsondiffview"
-version = "3.1.0"
-description = "Deterministic, review-oriented strict JSON diffs for humans"
+version = "4.0.0"
+description = "Review strict JSON changes in the terminal or as structured data"
 readme = "README.md"
 requires-python = ">=3.11"
 license = "MIT"
@@ -25,17 +25,19 @@ classifiers = [
   "Programming Language :: Python :: 3.12",
   "Programming Language :: Python :: 3.13",
   "Programming Language :: Python :: 3.14",
+  "Programming Language :: Python :: 3.15",
   "Topic :: Software Development :: Testing",
   "Topic :: Utilities",
 ]
 dependencies = [
-  "click>=8.4.2,<8.5",
-  "regex==2026.6.28",
-  "wcwidth==0.8.2",
+  "click>=8.5.1,<8.6",
+  "regex==2026.12.32",
+  "wcwidth==0.9.7",
 ]
 
 [project.urls]
 Homepage = "https://github.com/WAcry/jsondiffview"
+Playground = "https://wacry.github.io/jsondiffview/"
 Repository = "https://github.com/WAcry/jsondiffview"
 Issues = "https://github.com/WAcry/jsondiffview/issues"
 Changelog = "https://github.com/WAcry/jsondiffview/releases"
@@ -44,13 +46,18 @@ Changelog = "https://github.com/WAcry/jsondiffview/releases"
 jdv = "jsondiffview.cli:main"
 
 [dependency-groups]
+test = [
+  "jsonschema>=4.23,<5",
+  "pytest>=9.2",
+]
 dev = [
-  "mypy>=1.17",
-  "packaging==26.2",
-  "pytest>=8.4",
-  "readme-renderer[md]>=45.0",
-  "ruff>=0.12",
-  "types-regex>=2026.6.28.20260630",
+  { include-group = "test" },
+  "mypy>=2.5",
+  "packaging>=26.2,<27",
+  "readme-renderer[md]>=46",
+  "ruff>=0.17.8",
+  "types-jsonschema>=4.23",
+  "types-regex>=2026.12.31.20261229",
 ]
 
 [tool.hatch.build.targets.wheel]

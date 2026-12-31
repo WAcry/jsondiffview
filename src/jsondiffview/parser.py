@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import math
+import sys
 from decimal import Decimal, InvalidOperation
 from typing import TypeAlias, cast
 
@@ -18,7 +19,7 @@ from .model import (
 INTEGER_DIGIT_LIMIT = 4_300
 DECIMAL_LEXEME_LIMIT = 10_000
 CONTAINER_DEPTH_LIMIT = 256
-_INTEGER_CHUNK_SIZE = 9
+_INTEGER_CHUNK_SIZE = sys.int_info.str_digits_check_threshold
 
 
 class JsonParseError(InputError):
@@ -32,18 +33,27 @@ def decode_json_bytes(data: bytes, source: str) -> JsonValue:
     """Decode UTF-8 bytes and construct a strict typed JSON value."""
 
     try:
-        text = data.decode("utf-8-sig")
+        # Decode the original bytes so error offsets include a leading BOM.
+        text = data.decode("utf-8").removeprefix("\ufeff")
     except UnicodeDecodeError as error:
         raise JsonParseError(
             f"{source}: invalid UTF-8 at byte {error.start}."
         ) from error
 
+    return _parse_text(text, source)
+
+
+def _parse_text(text: str, source: str) -> JsonValue:
     def parse_integer(lexeme: str) -> JsonNumber:
         digits = lexeme.removeprefix("-")
         if len(digits) > INTEGER_DIGIT_LIMIT:
             raise JsonParseError(
                 f"{source}: integer exceeds the supported numeric limit."
             )
+        if len(digits) <= _INTEGER_CHUNK_SIZE:
+            return JsonNumber(JsonNumberKind.INTEGER, int(lexeme), lexeme)
+        # Respect our documented limit even if this interpreter is configured
+        # with a lower decimal conversion limit. Never change process settings.
         value = 0
         for start in range(0, len(digits), _INTEGER_CHUNK_SIZE):
             chunk = digits[start : start + _INTEGER_CHUNK_SIZE]
@@ -108,31 +118,21 @@ def decode_json_bytes(data: bytes, source: str) -> JsonValue:
     return typed_value
 
 
-def _validate_container_depth(value: JsonValue, source: str) -> None:
+def _validate_container_depth(value: JsonValue, source: str, depth: int = 1) -> None:
     """Reject trees deeper than recursive core stages can safely traverse."""
 
     if not isinstance(value, (dict, list)):
         return
-    stack: list[tuple[JsonValue, int]] = [(value, 1)]
-    while stack:
-        current, depth = stack.pop()
-        if depth > CONTAINER_DEPTH_LIMIT:
-            raise JsonParseError(
-                f"{source}: container nesting exceeds the supported limit of "
-                f"{CONTAINER_DEPTH_LIMIT}."
-            )
-        if isinstance(current, dict):
-            stack.extend(
-                (child, depth + 1)
-                for child in current.values()
-                if isinstance(child, (dict, list))
-            )
-        elif isinstance(current, list):
-            stack.extend(
-                (child, depth + 1)
-                for child in current
-                if isinstance(child, (dict, list))
-            )
+    if depth > CONTAINER_DEPTH_LIMIT:
+        raise JsonParseError(
+            f"{source}: container nesting exceeds the supported limit of "
+            f"{CONTAINER_DEPTH_LIMIT}."
+        )
+    # Walk depth-first. A flat array of objects needs no second array of frames.
+    children = value.values() if isinstance(value, dict) else value
+    for child in children:
+        if isinstance(child, (dict, list)):
+            _validate_container_depth(child, source, depth + 1)
 
 
 def _normalized_json_error(
@@ -143,17 +143,27 @@ def _normalized_json_error(
 
     position = error.pos
     if position < len(text) and text[position] == ",":
+        # Some Python versions point at the comma, others at the closer.
+        # A comma *in place of* a value is a different syntax error.
+        previous = position - 1
+        while previous >= 0 and text[previous] in " \r\n\t":
+            previous -= 1
         closing = position + 1
-        while closing < len(text) and text[closing].isspace():
+        while closing < len(text) and text[closing] in " \r\n\t":
             closing += 1
-        if closing < len(text) and text[closing] in "}]":
+        if (
+            previous >= 0
+            and text[previous] not in "[{,:"
+            and closing < len(text)
+            and text[closing] in "}]"
+        ):
             return (
                 *_line_and_column(text, closing),
                 "trailing commas are not valid JSON",
             )
     if position < len(text) and text[position] in "}]":
         comma = position - 1
-        while comma >= 0 and text[comma].isspace():
+        while comma >= 0 and text[comma] in " \r\n\t":
             comma -= 1
         if comma >= 0 and text[comma] == ",":
             return (
@@ -170,33 +180,9 @@ def _line_and_column(text: str, position: int) -> tuple[int, int]:
 
 
 def strict_equal(left: JsonValue, right: JsonValue) -> bool:
-    """Compare JSON values without Python's bool/number coercions."""
+    """All numbers are JsonNumber, so native equality respects kind and value."""
 
-    if left is None or right is None:
-        return left is None and right is None
-    if isinstance(left, bool) or isinstance(right, bool):
-        return isinstance(left, bool) and isinstance(right, bool) and left is right
-    if isinstance(left, JsonNumber) or isinstance(right, JsonNumber):
-        return (
-            isinstance(left, JsonNumber)
-            and isinstance(right, JsonNumber)
-            and left.kind is right.kind
-            and left.value == right.value
-        )
-    if isinstance(left, str) or isinstance(right, str):
-        return isinstance(left, str) and isinstance(right, str) and left == right
-    if isinstance(left, list) or isinstance(right, list):
-        return (
-            isinstance(left, list)
-            and isinstance(right, list)
-            and len(left) == len(right)
-            and all(
-                strict_equal(old, new) for old, new in zip(left, right, strict=True)
-            )
-        )
-    if left.keys() != right.keys():
-        return False
-    return all(strict_equal(left[key], right[key]) for key in left)
+    return left == right
 
 
 def canonical_fingerprint(value: JsonValue) -> Fingerprint:

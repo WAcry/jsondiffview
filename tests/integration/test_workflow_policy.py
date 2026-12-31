@@ -5,9 +5,9 @@ from pathlib import Path
 
 import pytest
 
-CHECKOUT_ACTION = "actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0"
-SETUP_UV_ACTION = "astral-sh/setup-uv@08807647e7069bb48b6ef5acd8ec9567f424441b"
-PUBLISH_ACTION = "pypa/gh-action-pypi-publish@cef221092ed1bacb1cc03d23a2d87d1d172e277b"
+CHECKOUT_ACTION = "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1"
+SETUP_UV_ACTION = "astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951"
+PUBLISH_ACTION = "pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086"
 
 
 def test_github_workflows_isolate_the_exact_publish_surface() -> None:
@@ -23,9 +23,37 @@ def test_github_workflows_isolate_the_exact_publish_surface() -> None:
         for path in workflows.glob("*")
         if path.is_file()
     }
-    assert set(files) == {"ci.yml", "publish.yml"}
+    assert set(files) == {"ci.yml", "publish.yml", "pages.yml"}
+    assert "uvx --from twine==7.0.0 --with packaging==26.2" in files["ci.yml"]
+    assert "twine check --strict dist/*.whl dist/*.tar.gz" in files["ci.yml"]
     _assert_quality_workflow(files["ci.yml"])
     _assert_publish_workflow(files["publish.yml"])
+    _assert_pages_workflow(files["pages.yml"])
+
+
+def _assert_pages_workflow(text: str) -> None:
+    assert "on:\n  workflow_dispatch:\n\npermissions:" in text
+    assert _permission_blocks(text) == [
+        (0, ("contents: read",)),
+        (4, ("pages: write", "id-token: write")),
+    ]
+    _assert_actions_are_pinned(text)
+    build = _job_block(text, "build")
+    assert "if: github.ref == 'refs/heads/main'" in build
+    assert "gh release view" in build and "scripts/download_release.py" in build
+    assert "web/check.py build/site" in build
+    assert "path: build/site" in build
+    assert _action_uses(build) == [
+        CHECKOUT_ACTION,
+        SETUP_UV_ACTION,
+        "actions/upload-pages-artifact@184611a949513b20f61dfa428290541c8711cfdf",
+    ]
+    deploy = _job_block(text, "deploy")
+    assert "needs: build" in deploy and "name: github-pages" in deploy
+    assert "run:" not in deploy and "secrets:" not in deploy
+    assert _action_uses(deploy) == [
+        "actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346"
+    ]
 
 
 @pytest.mark.parametrize(
@@ -119,7 +147,7 @@ def _assert_publish_workflow(text: str) -> None:
         "    inputs:\n"
         "      tag:\n"
         "        description: Existing final GitHub Release tag "
-        "(for example, v3.0.0)\n"
+        "(for example, v4.0.0)\n"
         "        required: true\n"
         "        type: string\n"
         "\n"
@@ -164,8 +192,8 @@ def _assert_publish_workflow(text: str) -> None:
     assert "verify-metadata: true" in publish_job
     assert "verbose: false" in publish_job
     assert "print-hash: true" in publish_job
-    assert "scripts.prepare_publisher_compat" in publish_job
-    assert "PYTHONPATH: /github/workspace/.pypi-action-compat" in publish_job
+    assert "PYTHONPATH:" not in publish_job
+    assert "sitecustomize" not in publish_job
     for job in ("inspect", "verify"):
         job_text = _job_block(text, job)
         assert "environment:" not in job_text
@@ -291,7 +319,7 @@ def _assert_actions_are_pinned(text: str) -> None:
 
 
 def _action_uses(text: str) -> list[str]:
-    return re.findall(r"(?m)^\s*uses:\s*(\S+)\s*(?:#.*)?$", text)
+    return re.findall(r"(?m)^\s*(?:-\s+)?uses:\s*(\S+)\s*(?:#.*)?$", text)
 
 
 def _job_block(text: str, job: str) -> str:

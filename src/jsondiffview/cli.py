@@ -1,77 +1,131 @@
-"""Click command boundary, byte I/O, streams, and process statuses."""
+"""Click command, output selection and process exit codes."""
 
 from __future__ import annotations
 
-import errno
 import os
 import sys
-from collections.abc import Mapping, Sequence
-from contextlib import suppress
-from pathlib import Path
-from typing import BinaryIO, Protocol, cast
+from collections.abc import Sequence
 
 import click
 
-from . import __version__
-from .color import serialize_ansi, serialize_plain
-from .diff import DEFAULT_MATCH_KEYS, build_diff
-from .model import (
-    ColorMode,
-    InputError,
-    JsonDiffError,
-    OutputError,
-    View,
-    bounded_diagnostic_text,
-    bounded_text_repr,
+from . import report
+from .api import _match_keys, _Pair, _select
+from .model import ArrayMode, ColorMode, JsonDiffError, View
+from .pointers import validate_pointer
+from .streams import (
+    _BrokenOutput,
+    _pacify_stdout,
+    _read_input,
+    _source_name,
+    _write_chunks,
+    _write_control_stdout,
+    _write_diagnostic,
+    _write_stderr,
+    color_enabled,
 )
-from .parser import decode_json_bytes, strict_equal
-from .render import render_diff
 
 
-class _TerminalStream(Protocol):
-    def isatty(self) -> bool:
-        """Return whether the stream is attached to a terminal."""
-
-
-class _BrokenOutput(Exception):
-    """The downstream stdout consumer closed the pipe."""
-
-
-def _help_option_callback(
-    context: click.Context,
-    _parameter: click.Parameter,
-    value: bool,
-) -> None:
+def _control(context: click.Context, parameter: click.Parameter, value: bool) -> None:
     if not value or context.resilient_parsing:
         return
-    _write_control_stdout(context.get_help().rstrip("\n") + "\n")
+    if parameter.name == "version":
+        from . import __version__
+
+        text = f"jdv {__version__}"
+    elif parameter.name == "schema":
+        from importlib.resources import files
+
+        text = files("jsondiffview").joinpath("report.schema.json").read_text("utf-8")
+    else:
+        text = context.get_help()
+    _write_control_stdout(text.rstrip("\n") + "\n")
     context.exit()
 
 
-def _version_option_callback(
-    context: click.Context,
-    _parameter: click.Parameter,
-    value: bool,
-) -> None:
-    if not value or context.resilient_parsing:
-        return
-    _write_control_stdout(f"jdv {__version__}\n")
-    context.exit()
+class _Command(click.Command):
+    """Group the actual Click help records so option syntax stays in sync."""
+
+    def format_options(
+        self, ctx: click.Context, formatter: click.HelpFormatter
+    ) -> None:
+        options = {param.name: param for param in self.get_params(ctx)}
+        for title, names in (
+            ("Output", ("output", "view", "color", "quiet")),
+            ("Comparison", ("at", "ignore", "array_mode", "match_key")),
+            ("Reports", ("no_values", "limit", "offset", "schema")),
+            ("Reference", ("help", "version")),
+        ):
+            with formatter.section(title):
+                formatter.write_dl(
+                    [
+                        record
+                        for name in names
+                        if (record := options[name].get_help_record(ctx)) is not None
+                    ]
+                )
 
 
 @click.command(
     name="jdv",
+    cls=_Command,
     add_help_option=False,
+    epilog=(
+        "\b\n"
+        "Examples:\n"
+        "  jdv before.json after.json\n"
+        "  jdv -k uuid --ignore '/items/*/time' before.json after.json\n"
+        "  jdv -f paths --at /services before.json after.json\n"
+        "  jdv -f json --no-values --limit 10 - after.json\n"
+        "  jdv -f json --offset 1 --limit 1 before.json after.json\n\n"
+        "Reports go to stdout. JSON and stat also print on equality. "
+        "JSON reports use jsondiffview/v1 with counts, omitted and changes. "
+        "Page by change, using the same inputs and comparison options.\n\n"
+        "\b\n"
+        "Exit codes:\n"
+        "  0  Equal. Text mode writes a notice to stderr unless quiet.\n"
+        "  1  Different. The comparison succeeded.\n"
+        "  2  Invalid options, invalid JSON or I/O error. Check stderr."
+    ),
 )
 @click.argument("old_json", metavar="OLD_JSON")
 @click.argument("new_json", metavar="NEW_JSON")
 @click.option(
+    "-f",
+    "--format",
+    "output",
+    type=click.Choice(["text", "paths", "stat", "json"]),
+    metavar="FORMAT",
+    default="text",
+    help="text (default), paths (JSON Pointers), stat (counts) or json (for tools).",
+)
+@click.option(
     "-v",
     "--view",
-    type=click.Choice([view.value for view in View], case_sensitive=True),
-    default=View.REVIEW.value,
-    show_default=True,
-    help="Detail level.",
+    type=click.Choice([view.value for view in View]),
+    metavar="VIEW",
+    help="Text context: summary, review (default) or full.",
+)
+@click.option(
+    "--at",
+    metavar="POINTER",
+    default="",
+    help="Select the same JSON Pointer in both inputs before matching.",
+)
+@click.option(
+    "--ignore",
+    multiple=True,
+    metavar="POINTER",
+    help=(
+        "Skip an absolute object field before --at. "
+        "Use * for every array entry. Repeat for more fields."
+    ),
+)
+@click.option(
+    "--array-mode",
+    type=click.Choice([mode.value for mode in ArrayMode]),
+    metavar="MODE",
+    default=ArrayMode.MATCH.value,
+    help="match (default) follows items by key or value. index compares positions.",
 )
 @click.option(
     "-k",
@@ -79,30 +133,54 @@ def _version_option_callback(
     metavar="FIELD",
     multiple=True,
     help=(
-        "Array-object identity key; repeat in priority order. "
-        "Any occurrence replaces defaults: id, key, name, title."
+        "Repeat in priority order to replace id, key, name, title. Only for match mode."
     ),
+)
+@click.option(
+    "--limit",
+    type=click.IntRange(min=0),
+    metavar="N",
+    help="Show up to N changes in paths or json. Counts stay exact.",
+)
+@click.option(
+    "--offset",
+    type=click.IntRange(min=0),
+    metavar="N",
+    help="Skip the first N changes in paths or json.",
+)
+@click.option(
+    "--no-values",
+    is_flag=True,
+    help="Omit old, new and match.value. Paths remain. JSON only.",
 )
 @click.option(
     "-c",
     "--color",
-    type=click.Choice([mode.value for mode in ColorMode], case_sensitive=True),
+    type=click.Choice([mode.value for mode in ColorMode]),
+    metavar="MODE",
     default=ColorMode.AUTO.value,
-    show_default=True,
-    help="Review color policy.",
+    help="Text color: auto (default), always or never.",
 )
 @click.option(
     "-q",
     "--quiet",
     is_flag=True,
-    help="Suppress the equality notice only.",
+    help="Only set the exit code and report errors. Skip matching and rendering.",
+)
+@click.option(
+    "--schema",
+    is_flag=True,
+    is_eager=True,
+    expose_value=False,
+    callback=_control,
+    help="Print the JSON report schema and exit. No inputs needed.",
 )
 @click.option(
     "--version",
     is_flag=True,
     is_eager=True,
     expose_value=False,
-    callback=_version_option_callback,
+    callback=_control,
     help="Show the version and exit.",
 )
 @click.option(
@@ -111,57 +189,83 @@ def _version_option_callback(
     is_flag=True,
     is_eager=True,
     expose_value=False,
-    callback=_help_option_callback,
+    callback=_control,
     help="Show this message and exit.",
 )
-@click.pass_context
 def command(
-    context: click.Context,
     old_json: str,
     new_json: str,
-    view: str,
+    output: str,
+    view: str | None,
+    at: str,
+    ignore: tuple[str, ...],
+    array_mode: str,
     match_key: tuple[str, ...],
+    limit: int | None,
+    offset: int | None,
+    no_values: bool,
     color: str,
     quiet: bool,
-) -> None:
-    """Compare strict OLD_JSON (before) with NEW_JSON (after)."""
+) -> int:
+    """Review changes between two UTF-8 JSON files, before and after.
+
+    Use - for one input to read stdin. Object order is ignored. Array order
+    and number types matter. Duplicate object keys are errors.
+    """
 
     if old_json == new_json == "-":
         raise click.UsageError("OLD_JSON and NEW_JSON cannot both use stdin.")
-    duplicate = _first_duplicate(match_key)
-    if duplicate is not None:
-        raise click.UsageError(
-            f"duplicate --match-key value {bounded_text_repr(duplicate)}."
-        )
-    match_keys = match_key or DEFAULT_MATCH_KEYS
+    if quiet and output != "text":
+        raise click.UsageError("--quiet cannot be combined with a report format.")
+    if output != "json" and no_values:
+        raise click.UsageError("--no-values requires --format json.")
+    if output not in {"json", "paths"} and (limit is not None or offset is not None):
+        raise click.UsageError("--limit and --offset require --format paths or json.")
+    offset = offset or 0
+    if offset > sys.maxsize or (limit is not None and limit > sys.maxsize):
+        raise click.UsageError(f"--limit and --offset must be at most {sys.maxsize}.")
+    if output != "text" and view is not None:
+        raise click.UsageError("--view applies only to --format text.")
 
-    old_bytes = _read_input(old_json)
-    new_bytes = _read_input(new_json)
-    old = decode_json_bytes(old_bytes, _source_name(old_json))
-    new = decode_json_bytes(new_bytes, _source_name(new_json))
+    mode = ArrayMode(array_mode)
+    keys = _match_keys(match_key or None, mode)
+    validate_pointer(at)
+    for pointer in ignore:
+        validate_pointer(pointer, field=True)
+    # Parse each document before reading the next one. In particular a bad
+    # old file must fail without blocking on stdin for the new document.
+    pair = _Pair.from_selections(
+        _select(_read_input(old_json), _source_name(old_json), at, ignore),
+        _select(_read_input(new_json), _source_name(new_json), at, ignore),
+        at,
+    )
+    if quiet:
+        return 0 if pair.equal() else 1
 
-    if strict_equal(old, new):
-        if not quiet:
-            _write_stderr(
-                "No semantic differences.\n",
-                failure_message="unable to write the equality notice.",
+    result = pair.compare(keys, mode)
+    if output == "json":
+        _write_chunks(
+            report.json_chunks(
+                result._tree, values=not no_values, offset=offset, limit=limit
             )
-        return
-
-    tree = build_diff(old, new, match_keys)
-    spans = render_diff(tree, View(view))
-    use_color = color_enabled(ColorMode(color), sys.stdout, os.environ)
-    review = serialize_ansi(spans) if use_color else serialize_plain(spans)
-    try:
-        _write_review(review)
-    except _BrokenOutput:
-        _pacify_stdout()
-        context.exit(2)
-    context.exit(1)
+        )
+    elif output == "stat":
+        _write_chunks((report.stat_line(result._tree),))
+    elif output == "paths":
+        _write_chunks(report.path_lines(result._tree, offset=offset, limit=limit))
+    elif result.equal:
+        _write_stderr(
+            "No semantic differences.\n",
+            failure_message="unable to write the equality notice.",
+        )
+    else:
+        use_color = color_enabled(ColorMode(color), sys.stdout, os.environ)
+        _write_chunks(result._text(View(view or View.REVIEW), color=use_color))
+    return 0 if result.equal else 1
 
 
 def main(args: Sequence[str] | None = None) -> int:
-    """Run the command with stable expected-error translation."""
+    """Translate expected failures to a single diagnostic and exit code 2."""
 
     try:
         result = command.main(
@@ -171,7 +275,10 @@ def main(args: Sequence[str] | None = None) -> int:
             windows_expand_args=False,
         )
     except click.ClickException as error:
-        _write_diagnostic(error.format_message())
+        message = error.format_message()
+        if isinstance(error, (click.MissingParameter, click.NoSuchOption)):
+            message += " Try 'jdv --help'."
+        _write_diagnostic(message)
         return 2
     except click.Abort:
         _write_diagnostic("operation aborted.")
@@ -183,144 +290,3 @@ def main(args: Sequence[str] | None = None) -> int:
         _write_diagnostic(str(error))
         return 2
     return int(result or 0)
-
-
-def color_enabled(
-    mode: ColorMode,
-    stdout: _TerminalStream,
-    environment: Mapping[str, str],
-) -> bool:
-    """Resolve the explicit color policy without implicit framework behavior."""
-
-    if mode is ColorMode.ALWAYS:
-        return True
-    if mode is ColorMode.NEVER:
-        return False
-    try:
-        is_terminal = stdout.isatty()
-    except ValueError as error:
-        raise _BrokenOutput from error
-    except OSError as error:
-        raise OutputError("unable to inspect review output.") from error
-    return is_terminal and not bool(environment.get("NO_COLOR"))
-
-
-def _first_duplicate(values: tuple[str, ...]) -> str | None:
-    seen: set[str] = set()
-    for value in values:
-        if value in seen:
-            return value
-        seen.add(value)
-    return None
-
-
-def _source_name(path: str) -> str:
-    return "stdin" if path == "-" else bounded_text_repr(path)
-
-
-def _read_input(path: str) -> bytes:
-    if path == "-":
-        stream = getattr(sys.stdin, "buffer", sys.stdin)
-        try:
-            data = stream.read()
-        except (OSError, ValueError) as error:
-            raise InputError("stdin: unable to read input.") from error
-        if not isinstance(data, str):
-            return cast(bytes, data)
-        try:
-            return data.encode("utf-8")
-        except UnicodeEncodeError as error:
-            raise InputError("stdin: input is not valid UTF-8 text.") from error
-
-    source = _source_name(path)
-    try:
-        return Path(path).read_bytes()
-    except FileNotFoundError as error:
-        raise InputError(f"{source}: input file was not found.") from error
-    except IsADirectoryError as error:
-        raise InputError(
-            f"{source}: expected an input file, found a directory."
-        ) from error
-    except PermissionError as error:
-        raise InputError(f"{source}: permission denied while reading input.") from error
-    except OSError as error:
-        raise InputError(f"{source}: unable to read input file.") from error
-
-
-def _write_review(text: str) -> None:
-    stream = sys.stdout
-    try:
-        if not stream.isatty() and hasattr(stream, "buffer"):
-            binary = cast(BinaryIO, stream.buffer)
-            data = text.encode("utf-8")
-            if binary.write(data) != len(data):
-                raise OSError(errno.EIO, "short stdout write")
-            binary.flush()
-        else:
-            click.echo(text, file=stream, nl=False, color=True)
-            stream.flush()
-    except (OSError, ValueError) as error:
-        if isinstance(error, ValueError) or _is_broken_pipe(error):
-            raise _BrokenOutput from error
-        raise OutputError("unable to write review output.") from error
-
-
-def _write_control_stdout(text: str) -> None:
-    stream = sys.stdout
-    try:
-        if hasattr(stream, "buffer"):
-            binary = cast(BinaryIO, stream.buffer)
-            data = text.encode("utf-8")
-            if binary.write(data) != len(data):
-                raise OSError(errno.EIO, "short stdout write")
-            binary.flush()
-        else:
-            if stream.write(text) != len(text):
-                raise OSError(errno.EIO, "short stdout write")
-            stream.flush()
-    except (OSError, ValueError) as error:
-        if isinstance(error, ValueError) or _is_broken_pipe(error):
-            raise _BrokenOutput from error
-        raise OutputError("unable to write command output.") from error
-
-
-def _is_broken_pipe(error: OSError) -> bool:
-    winerror = getattr(error, "winerror", None)
-    # CPython can lose the native pipe code and expose EINVAL for this case.
-    windows_pipe_without_winerror = (
-        os.name == "nt" and error.errno == errno.EINVAL and winerror is None
-    )
-    return (
-        isinstance(error, BrokenPipeError)
-        or error.errno == errno.EPIPE
-        or winerror in {109, 232}
-        or windows_pipe_without_winerror
-    )
-
-
-def _pacify_stdout() -> None:
-    stream = sys.stdout
-    with suppress(OSError, ValueError):
-        stream.close()
-    sys.stdout = open(os.devnull, "w", encoding="utf-8")  # noqa: SIM115
-
-
-def _write_diagnostic(message: str) -> None:
-    _write_stderr(f"jdv: error: {bounded_diagnostic_text(message)}\n")
-
-
-def _write_stderr(text: str, *, failure_message: str | None = None) -> None:
-    stream = sys.stderr
-    try:
-        if hasattr(stream, "buffer") and not stream.isatty():
-            binary = cast(BinaryIO, stream.buffer)
-            data = text.encode("utf-8")
-            if binary.write(data) != len(data):
-                raise OSError(errno.EIO, "short stderr write")
-            binary.flush()
-        else:
-            click.echo(text, file=stream, nl=False, color=False)
-            stream.flush()
-    except (OSError, ValueError) as error:
-        if failure_message is not None:
-            raise OutputError(failure_message) from error

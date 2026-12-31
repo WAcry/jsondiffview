@@ -1,10 +1,14 @@
 from __future__ import annotations
 
 from dataclasses import replace
-from itertools import combinations, pairwise, permutations
+from difflib import Match, SequenceMatcher
+from itertools import combinations, pairwise, permutations, product
+from unittest.mock import patch
 
 import pytest
+import regex
 
+from jsondiffview import strings
 from jsondiffview.model import View
 from jsondiffview.strings import (
     BLOB_DENSE_CODE_POINT_LIMIT,
@@ -26,7 +30,6 @@ from jsondiffview.strings import (
     StringBudgets,
     StringMode,
     TokenKind,
-    _line_similarity_score,
     _unique_line_anchors,
     bounded_excerpt,
     build_string_diff,
@@ -83,6 +86,16 @@ def test_uax29_grapheme_clusters_are_not_split(
     expected: list[str],
 ) -> None:
     assert [item.text for item in split_graphemes(text)] == expected
+
+
+def test_region_runs_follow_unicode_grapheme_boundaries() -> None:
+    for prefix, length, suffix in product(
+        ["", "\u0600", "🇨\u0301", "x"], range(1, 10), ["", "\u0301", "\u200d👩", "x"]
+    ):
+        text = prefix + "🇩" * length + suffix
+        assert [item.text for item in split_graphemes(text)] == regex.findall(
+            r"\X", text
+        )
 
 
 @pytest.mark.parametrize(
@@ -366,6 +379,12 @@ def test_similar_line_pairing_rejects_separator_only_overlap(
     assert all(not row.fragments for row in result.rows)
 
 
+def test_line_endings_do_not_make_unrelated_words_similar() -> None:
+    result = build_string_diff("a\n", "b\n")
+    assert isinstance(result, MultilineStringDiff)
+    assert all(not row.fragments for row in result.rows)
+
+
 def test_patience_anchor_tie_prefers_the_earliest_new_line() -> None:
     old = (_logical_line("a\n"), _logical_line("b\n"))
     new = (_logical_line("b\n"), _logical_line("a\n"))
@@ -390,15 +409,9 @@ def test_similarity_line_code_point_boundaries(
     length: int,
     expected_cost: int,
 ) -> None:
-    old = _logical_line("a" * length)
-    new = _logical_line("b" * length)
-    _score, cost = _line_similarity_score(
-        old,
-        new,
-        tokenize_string(old.body),
-        tokenize_string(new.body),
-    )
-    assert cost == expected_cost
+    result = build_string_diff("a" * (length - 1) + "\n", "b" * (length - 1) + "\n")
+    assert isinstance(result, MultilineStringDiff)
+    assert result.work.similarity_matcher_cells == expected_cost
 
 
 @pytest.mark.parametrize(
@@ -406,15 +419,9 @@ def test_similarity_line_code_point_boundaries(
     [(511, True), (512, True), (513, False)],
 )
 def test_similarity_line_unit_boundaries(units: int, admitted: bool) -> None:
-    old = _logical_line("🙂" * units)
-    new = _logical_line("🙃" * units)
-    _score, cost = _line_similarity_score(
-        old,
-        new,
-        tokenize_string(old.body),
-        tokenize_string(new.body),
-    )
-    assert (cost > 0) is admitted
+    result = build_string_diff("🙂" * units + "\n", "🙃" * units + "\n")
+    assert isinstance(result, MultilineStringDiff)
+    assert (result.work.similarity_matcher_cells > 0) is admitted
 
 
 def test_terminator_only_change_is_a_mandatory_pair_candidate() -> None:
@@ -430,10 +437,10 @@ def test_terminator_only_change_is_a_mandatory_pair_candidate() -> None:
 def test_oversized_terminator_only_change_skips_similarity_tokenization(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    def fail_if_called(_text: str) -> tuple[object, ...]:
+    def fail_if_called(_text: str, _limit: int) -> tuple[object, ...]:
         raise AssertionError("oversized mandatory pairs must not be tokenized")
 
-    monkeypatch.setattr("jsondiffview.strings.tokenize_string", fail_if_called)
+    monkeypatch.setattr(strings, "_tokenize_string_limited", fail_if_called)
     body = "a" * (SIMILARITY_LINE_CODE_POINT_LIMIT + 1)
     result = build_string_diff(body + "\n", body + "\r\n")
 
@@ -568,7 +575,7 @@ def test_similar_line_pair_cell_budget_boundaries(
 
 @pytest.mark.parametrize(
     ("cell_limit", "paired"),
-    [(36, False), (37, True), (38, True)],
+    [(25, False), (26, True), (27, True)],
 )
 def test_similarity_matcher_cell_budget_boundaries(
     cell_limit: int,
@@ -581,6 +588,103 @@ def test_similarity_matcher_cell_budget_boundaries(
     )
     assert isinstance(result, MultilineStringDiff)
     assert any(row.fragments for row in result.rows) is paired
+
+
+def test_similarity_budget_is_charged_before_each_matcher() -> None:
+    # Each block has two candidate pairs, each costing 3 x 3 cells. The first
+    # match fits, the second would overflow, and later blocks must not retry it.
+    old = "".join(f"key:old\nkeep{i}\n" for i in range(3))
+    new = "".join(f"key:new\nkey:newer\nkeep{i}\n" for i in range(3))
+    with patch.object(
+        strings, "_BoundedMatcher", wraps=strings._BoundedMatcher
+    ) as matcher:
+        analysis = build_string_diff(
+            old, new, budgets=StringBudgets(similarity_matcher_cells=10)
+        )
+    calls = [
+        len(call.args[0]) * len(call.args[1])
+        for call in matcher.call_args_list
+        if call.args[0] and isinstance(call.args[0][0], tuple)
+    ]
+    assert isinstance(analysis, MultilineStringDiff)
+    assert analysis.fallback_reason is FallbackReason.SIMILARITY_CELLS
+    assert analysis.work.similarity_matcher_cells == 9
+    assert calls == [9]
+
+
+def test_declined_grapheme_match_charges_only_completed_token_work() -> None:
+    analysis = build_string_diff(
+        "line2\n", "lineX\n", budgets=StringBudgets(similarity_matcher_cells=25)
+    )
+    assert isinstance(analysis, MultilineStringDiff)
+    assert analysis.fallback_reason is FallbackReason.SIMILARITY_CELLS
+    assert analysis.work.similarity_matcher_cells == 1
+
+
+def test_large_single_tokens_are_not_split_for_every_candidate_pair() -> None:
+    old = ("中" * 512 + "\n") * 20
+    new = ("國" * 512 + "\n") * 20
+    with patch.object(strings, "_GRAPHEME_RE", wraps=strings._GRAPHEME_RE) as graphemes:
+        analysis = build_string_diff(old, new)
+    assert isinstance(analysis, MultilineStringDiff)
+    assert analysis.work.similarity_matcher_cells == 20 * 20
+    assert graphemes.finditer.call_count <= 40
+    graphemes.findall.assert_not_called()
+
+
+@pytest.mark.parametrize(("before", "after"), [("ab", "ca"), ("a\nb\n", "c\na\n")])
+def test_repeated_symbols_cannot_spend_the_match_budget_per_subrange(
+    before: str, after: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    visits = 0
+    original = SequenceMatcher.find_longest_match
+
+    def count_candidates(
+        matcher: strings._BoundedMatcher, alo: int, ahi: int, blo: int, bhi: int
+    ) -> Match:
+        nonlocal visits
+        visits += sum(
+            len(matcher.b2j.get(matcher.a[i], ())) or 1 for i in range(alo, ahi)
+        )
+        return original(matcher, alo, ahi, blo, bhi)
+
+    monkeypatch.setattr(SequenceMatcher, "find_longest_match", count_candidates)
+    old, new = before * 100, after * 100
+    analysis = build_string_diff(old, new)
+    assert isinstance(analysis, (MultilineStringDiff, LongStringDiff))
+    assert analysis.fallback_reason is FallbackReason.MATCH_WORK
+    work = analysis.work
+    assert (
+        0
+        < visits
+        <= (
+            work.blob_matcher_cells
+            + work.small_gap_line_cells
+            + work.similarity_matcher_cells
+        )
+    )
+    if isinstance(analysis, MultilineStringDiff):
+        assert sum(row.kind is LineKind.UNCHANGED for row in analysis.rows) == 100
+        assert (
+            "".join(row.text for row in analysis.rows if row.kind is not LineKind.ADDED)
+            == old
+        )
+        assert (
+            "".join(
+                row.text for row in analysis.rows if row.kind is not LineKind.REMOVED
+            )
+            == new
+        )
+    else:
+        assert analysis.hunks == (strings.LongStringHunk(0, len(old), 0, len(new)),)
+
+
+def test_aligned_repetition_skips_redundant_searches() -> None:
+    with patch.object(SequenceMatcher, "find_longest_match") as search:
+        result = build_string_diff("ab" * 400, "ac" * 400)
+    search.assert_not_called()
+    assert isinstance(result, LongStringDiff)
+    assert result.hunks == (strings.LongStringHunk(1, 800, 1, 800),)
 
 
 def test_views_project_one_multiline_analysis_without_mutating_it() -> None:
@@ -728,6 +832,160 @@ def test_coarse_multiline_preview_reports_exact_omitted_code_points() -> None:
     assert (added.count, added.omitted_code_points) == (1, len("zzz\n"))
 
 
+def test_coarse_line_scan_matches_exact_cr_lf_and_crlf_boundaries() -> None:
+    for pieces in product(("x", "\r", "\n", "\r\n", "\u2028"), repeat=5):
+        text = "".join(pieces)
+        if "\r" not in text and "\n" not in text:
+            continue
+        full = build_string_diff(text, "")
+        coarse = build_string_diff(text, "", budgets=StringBudgets(multiline_lines=1))
+        assert isinstance(full, MultilineStringDiff)
+        assert isinstance(coarse, MultilineStringDiff)
+        assert full.old_lines is not None
+        assert coarse.old_line_count == len(full.old_lines)
+        if coarse.old_line_count > 1:
+            expected = full.old_lines
+            if len(expected) > 4:
+                expected = (*expected[:2], *expected[-2:])
+            assert coarse.is_preview
+            assert [
+                row.text for row in coarse.rows if row.kind is LineKind.REMOVED
+            ] == [line.text for line in expected]
+
+
+@pytest.mark.parametrize("view", list(View))
+def test_multiline_preview_finds_the_edit_between_large_identical_runs(
+    view: View,
+) -> None:
+    padding = "\n" * 30_000
+    analysis = build_string_diff(padding + "OLD" + padding, padding + "NEW" + padding)
+    projected = project_string_diff(analysis, view, lambda text: text)
+    assert isinstance(projected, MultilineStringDiff)
+    assert projected.is_preview
+    assert projected.old_lines is None and projected.new_lines is None
+    assert projected.rows == (
+        strings.LineRow(LineKind.OMITTED, count=30_000, omitted_code_points=30_000),
+        strings.LineRow(LineKind.REMOVED, "OLD\n"),
+        strings.LineRow(LineKind.ADDED, "NEW\n"),
+        strings.LineRow(LineKind.OMITTED, count=29_999, omitted_code_points=29_999),
+    )
+
+
+@pytest.mark.parametrize(
+    ("old", "new", "before", "after", "edit"),
+    [
+        ("old\nx\r\ny", "new\nx\r\ny", (0, 0), (2, 4), ["old\n", "new\n"]),
+        ("x\r\ny\rold", "x\r\ny\rnew", (2, 5), (0, 0), ["old", "new"]),
+        ("x\rZ", "x\r\nZ", (0, 0), (1, 1), ["x\r", "x\r\n"]),
+        ("old\r\nend", "new\nend", (0, 0), (1, 3), ["old\r\n", "new\n"]),
+        ("x\nview", "x\nreview", (1, 2), (0, 0), ["view", "review"]),
+        ("a\nend", "a\nplus\nend", (1, 2), (1, 3), ["plus\n"]),
+        ("a\nminus\nend", "a\nend", (1, 2), (1, 3), ["minus\n"]),
+    ],
+)
+def test_input_and_display_caps_trim_only_complete_matching_lines(
+    old: str, new: str, before: tuple[int, int], after: tuple[int, int], edit: list[str]
+) -> None:
+    early = build_string_diff(old, new, budgets=StringBudgets(multiline_code_points=0))
+    detailed = build_string_diff(old, new)
+    late = project_string_diff(
+        detailed, View.FULL, lambda text: text, budgets=StringBudgets(detail_rows=0)
+    )
+    assert isinstance(early, MultilineStringDiff)
+    assert isinstance(late, MultilineStringDiff)
+    assert early.is_preview and late.is_preview
+    assert early.rows == late.rows
+    assert [row.text for row in early.rows if row.text] == edit
+    assert [
+        (row.count, row.omitted_code_points)
+        for row in early.rows
+        if row.kind is LineKind.OMITTED
+    ] == [edge for edge in (before, after) if edge[0]]
+
+
+def test_multiline_preview_preserves_counts_inside_and_outside_the_change() -> None:
+    head = "界\r\n" * 53
+    tail = "last\n" * 17
+    old = head + "a\na\nold1\nold22\na\na\n" + tail
+    new = head + "b\nb\nlonger\nb\nb\n" + tail
+    summary = build_string_diff(old, new, budgets=StringBudgets(multiline_lines=1))
+    assert isinstance(summary, MultilineStringDiff)
+    assert len(summary.rows) == 12
+    assert [
+        (row.kind, row.count, row.omitted_code_points)
+        for row in summary.rows
+        if row.count
+    ] == [
+        (LineKind.OMITTED, 53, len(head)),
+        (LineKind.REMOVED_OMITTED, 2, len("old1\nold22\n")),
+        (LineKind.ADDED_OMITTED, 1, len("longer\n")),
+        (LineKind.OMITTED, 17, len(tail)),
+    ]
+
+
+@pytest.mark.parametrize("view", list(View))
+@pytest.mark.parametrize(
+    "padding",
+    ["same prefix " * 20, "A" * 10_000, "👩‍💻" * 100],
+    ids=["prose", "oversize", "joined-emoji"],
+)
+def test_long_line_excerpts_show_a_change_between_identical_edges(
+    view: View, padding: str
+) -> None:
+    old = padding + "OLD" + padding + "\r\n"
+    new = padding + "NEW" + padding + "\r\n"
+    analysis = build_string_diff(old, new)
+    projected = project_string_diff(analysis, view, lambda text: text)
+    assert isinstance(projected, MultilineStringDiff)
+    removed, added = projected.rows
+    assert "OLD" in removed.text and "NEW" in added.text
+    for row, source in [(removed, old), (added, new)]:
+        assert row.text.startswith("…") and row.text.endswith("…")
+        assert len(row.text) <= strings.EXCERPT_CODE_POINT_LIMIT
+        assert display_width(row.text) <= strings.excerpt_cells_for_view(view)
+        assert row.omitted_code_points == len(source) - len(row.text[1:-1])
+        assert row.text[1:-1] in source
+
+
+def test_centered_window_counts_a_mark_attached_to_the_leading_ellipsis() -> None:
+    prefix = "A" * 100 + "\x00\u0903" + "B" * 23
+    suffix = "A" * 100 + "\n"
+    analysis = build_string_diff(prefix + "OLD" + suffix, prefix + "NEW" + suffix)
+    projected = project_string_diff(
+        analysis,
+        View.SUMMARY,
+        lambda text: text.replace("\x00", "\\u0000").replace("\n", "\\n"),
+    )
+    assert isinstance(projected, MultilineStringDiff)
+    for row in projected.rows:
+        assert display_width(row.text) <= SUMMARY_EXCERPT_CELLS
+
+
+def test_focused_excerpts_cover_an_entire_unpaired_replacement_block() -> None:
+    padding = "x" * 3_000
+    old = "".join(f"{padding}old{i}{padding}\n" for i in range(3))
+    new = "".join(f"{padding}new{i}{padding}\n" for i in range(3))
+    analysis = build_string_diff(old, new)
+    projected = project_string_diff(analysis, View.REVIEW, lambda text: text)
+    assert isinstance(projected, MultilineStringDiff)
+    expected = ["old0", "old1", "old2", "new0", "new1", "new2"]
+    for row, edit in zip(projected.rows, expected, strict=True):
+        assert edit in row.text
+        assert not row.fragments
+
+
+def test_focused_excerpts_cover_both_edges_of_a_preview() -> None:
+    padding = "a" * 200
+    old = "".join(f"{padding}old{i}{padding}\n" for i in range(8))
+    new = "".join(f"{padding}new{i}{padding}\n" for i in range(8))
+    analysis = build_string_diff(old, new, budgets=StringBudgets(multiline_lines=1))
+    projected = project_string_diff(analysis, View.REVIEW, lambda text: text)
+    assert isinstance(projected, MultilineStringDiff)
+    edits = [f"{side}{i}" for side in ("old", "new") for i in (0, 1, 6, 7)]
+    visible = [row.text for row in projected.rows if row.text]
+    assert all(edit in line for edit, line in zip(edits, visible, strict=True))
+
+
 def test_display_width_uses_fixed_unicode_cells() -> None:
     assert display_width("abc") == 3
     assert display_width("界") == 2
@@ -756,6 +1014,30 @@ def test_bounded_excerpt_streams_edges_without_materializing_all_graphemes(
     assert display_width(excerpt.text) <= 12
 
 
+@pytest.mark.parametrize("letter", ["x", "界", "🇨🇦"])
+def test_only_visible_edges_are_escaped(letter: str) -> None:
+    calls = 0
+
+    def escape(text: str) -> str:
+        nonlocal calls
+        calls += 1
+        return text
+
+    text = letter * 2_000
+    result = bounded_excerpt(text, 20, escape)
+    assert result.omitted > 0
+    assert display_width(result.text) <= 20
+    assert calls < 2 * strings.EXCERPT_CODE_POINT_LIMIT
+
+
+@pytest.mark.parametrize("suffix", ["\r\n", "🇩🇪", "e\u0301", "👩‍💻"])
+def test_excerpt_right_edge_never_starts_inside_a_cluster(suffix: str) -> None:
+    text = "a" * 200 + suffix
+    excerpt = bounded_excerpt(text, 20, max_code_points=3)
+    assert excerpt.text == "a…"
+    assert excerpt.omitted == len(text) - 1
+
+
 def test_blob_hunks_keep_exact_code_point_offsets_on_grapheme_boundaries() -> None:
     prefix = "word " * 110
     old = prefix + "👨\u200d👩\u200d👧\u200d👦" + " tail"
@@ -781,6 +1063,17 @@ def test_blob_common_suffix_uses_forward_flag_boundaries() -> None:
     assert result.hunks[-1].new_end == len(new) - len(flag)
 
 
+@pytest.mark.parametrize("edge", [4_095, 4_096, 4_097, 8_193])
+def test_ascii_scanning_preserves_unequal_hunk_lengths_across_blocks(edge: int) -> None:
+    prefix = "a" * edge
+    suffix = "b" * (edge + 1)
+    result = build_string_diff(prefix + "OLD" + suffix, prefix + "NEWER" + suffix)
+    assert isinstance(result, LongStringDiff)
+    assert (result.omitted_before, result.omitted_after) == (edge, edge + 1)
+    assert result.hunks == (strings.LongStringHunk(edge, edge + 3, edge, edge + 5),)
+    assert strings._common_grapheme_prefix(prefix + "\r\n", prefix + "\r") == edge
+
+
 def test_blob_projection_uses_view_specific_display_widths() -> None:
     old = "A" * 200 + "OLD" + "B" * 200
     new = "A" * 200 + "NEW" + "B" * 200
@@ -799,6 +1092,46 @@ def test_blob_projection_uses_view_specific_display_widths() -> None:
         assert isinstance(projected, ProjectedLongStringDiff)
         assert display_width(projected.hunks[0].old_excerpt.text) <= width
         assert display_width(projected.hunks[0].new_excerpt.text) <= width
+
+
+@pytest.mark.parametrize("view", list(View))
+@pytest.mark.parametrize("reverse", [False, True])
+def test_equal_context_does_not_hide_a_repeated_character_edit(
+    view: View, reverse: bool
+) -> None:
+    old = "a" * 1_000
+    new = old + "a"
+    if reverse:
+        old, new = new, old
+    projected = project_string_diff(
+        build_string_diff(old, new), view, lambda text: text
+    )
+    assert isinstance(projected, ProjectedLongStringDiff)
+    (hunk,) = projected.hunks
+    assert hunk.old_excerpt.text == old[1_000:]
+    assert hunk.new_excerpt.text == new[1_000:]
+    assert hunk.old_excerpt.source_start == hunk.new_excerpt.source_start == 1_000
+    assert hunk.old_excerpt.source_end == len(old)
+    assert hunk.new_excerpt.source_end == len(new)
+
+
+@pytest.mark.parametrize("view", list(View))
+def test_repeated_edit_returns_context_to_both_adjacent_gaps(view: View) -> None:
+    old = "X" + "q" * 100 + "a" * 200 + "b" * 100 + "Y"
+    new = "U" + "q" * 100 + "a" * 201 + "b" * 100 + "V"
+    projected = project_string_diff(
+        build_string_diff(old, new), view, lambda text: text
+    )
+    assert isinstance(projected, ProjectedLongStringDiff)
+    _, middle, _ = projected.hunks
+    assert (middle.old_excerpt.text, middle.new_excerpt.text) == ("", "a")
+    for left, right in pairwise(projected.hunks):
+        old_gap = old[left.old_excerpt.source_end : right.old_excerpt.source_start]
+        new_gap = new[left.new_excerpt.source_end : right.new_excerpt.source_start]
+        assert old_gap and old_gap == new_gap
+    for hunk in projected.hunks:
+        for source, excerpt in [(old, hunk.old_excerpt), (new, hunk.new_excerpt)]:
+            assert source[excerpt.source_start : excerpt.source_end] == excerpt.text
 
 
 def test_blob_projection_context_partitions_stay_on_grapheme_boundaries() -> None:

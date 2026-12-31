@@ -1,0 +1,8 @@
+{
+  "services": [
+    { "id": "worker", "port": 9001 },
+    { "id": "api", "port": 8080 }
+  ],
+  "message": "Deploy to production",
+  "retries": 3
+}

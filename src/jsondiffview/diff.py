@@ -1,10 +1,15 @@
-"""Recursive construction of the complete semantic diff tree."""
+"""Build the semantic tree without deciding how much context to show."""
 
 from __future__ import annotations
 
-from .matching import ArrayMatch, match_array
+from collections.abc import Container, Iterable, Iterator
+from dataclasses import dataclass
+from typing import TypeVar
+
 from .model import (
+    AlignmentBasis,
     ArrayEntry,
+    ArrayMode,
     DiffNode,
     DiffStatus,
     JsonPath,
@@ -14,245 +19,143 @@ from .model import (
 from .parser import strict_equal
 
 DEFAULT_MATCH_KEYS = ("id", "key", "name", "title")
+_Key = TypeVar("_Key", str, int)
 
 
 def build_diff(
     old: JsonValue,
     new: JsonValue,
     match_keys: tuple[str, ...] = DEFAULT_MATCH_KEYS,
+    *,
+    array_mode: ArrayMode = ArrayMode.MATCH,
+    old_path: JsonPath | None = (),
+    new_path: JsonPath | None = (),
 ) -> DiffNode:
-    """Compare two strict JSON documents into one complete semantic tree."""
+    """Compare selected values. A missing path differs from a present null."""
 
-    return _build_node(old, new, (), (), match_keys)
-
-
-def _build_node(
-    old: JsonValue,
-    new: JsonValue,
-    old_path: JsonPath,
-    new_path: JsonPath,
-    match_keys: tuple[str, ...],
-) -> DiffNode:
-    if strict_equal(old, new):
-        return DiffNode(
-            DiffStatus.UNCHANGED,
-            old,
-            new,
-            old_path,
-            new_path,
-        )
-    if isinstance(old, dict) and isinstance(new, dict):
-        members = _build_object_members(
-            old,
-            new,
-            old_path,
-            new_path,
-            match_keys,
-        )
-        return DiffNode(
-            DiffStatus.MODIFIED,
-            old,
-            new,
-            old_path,
-            new_path,
-            object_members=members,
-        )
-    if isinstance(old, list) and isinstance(new, list):
-        entries = _build_array_entries(
-            old,
-            new,
-            old_path,
-            new_path,
-            match_keys,
-        )
-        return DiffNode(
-            DiffStatus.MODIFIED,
-            old,
-            new,
-            old_path,
-            new_path,
-            array_entries=entries,
-        )
-    return DiffNode(
-        DiffStatus.MODIFIED,
-        old,
-        new,
-        old_path,
-        new_path,
-    )
+    return _Builder(match_keys, array_mode).node(old, new, old_path, new_path)
 
 
-def _build_object_members(
-    old: dict[str, JsonValue],
-    new: dict[str, JsonValue],
-    old_path: JsonPath,
-    new_path: JsonPath,
-    match_keys: tuple[str, ...],
-) -> tuple[ObjectMember, ...]:
-    common = old.keys() & new.keys()
-    anchors: dict[str, list[str]] = {}
-    pending: list[str] = []
-    for key in old:
-        if key in common:
-            if pending:
-                anchors[key] = pending
-                pending = []
-        else:
+def _removals(
+    old_keys: Iterable[_Key], surviving: Container[_Key]
+) -> tuple[dict[_Key, list[_Key]], list[_Key]]:
+    """Attach each removal to the next surviving key in the old document."""
+
+    anchors: dict[_Key, list[_Key]] = {}
+    pending: list[_Key] = []
+    for key in old_keys:
+        if key not in surviving:
             pending.append(key)
-    trailing = pending
+        elif pending:
+            anchors[key] = pending
+            pending = []
+    return anchors, pending
 
-    result: list[ObjectMember] = []
-    for key, new_value in new.items():
-        for removed_key in anchors.get(key, []):
-            result.append(
-                ObjectMember(
-                    removed_key,
-                    DiffNode(
-                        DiffStatus.REMOVED,
-                        old[removed_key],
-                        None,
-                        (*old_path, removed_key),
-                        None,
-                    ),
-                )
-            )
-        if key in old:
-            node = _build_node(
-                old[key],
-                new_value,
-                (*old_path, key),
-                (*new_path, key),
-                match_keys,
-            )
-        else:
-            node = DiffNode(
-                DiffStatus.ADDED,
-                None,
-                new_value,
-                None,
-                (*new_path, key),
-            )
-        result.append(ObjectMember(key, node))
 
-    for removed_key in trailing:
-        result.append(
-            ObjectMember(
-                removed_key,
-                DiffNode(
-                    DiffStatus.REMOVED,
-                    old[removed_key],
-                    None,
-                    (*old_path, removed_key),
-                    None,
-                ),
-            )
+@dataclass(frozen=True, slots=True)
+class _Builder:
+    match_keys: tuple[str, ...]
+    array_mode: ArrayMode
+
+    def node(
+        self,
+        old: JsonValue,
+        new: JsonValue,
+        old_path: JsonPath | None,
+        new_path: JsonPath | None,
+    ) -> DiffNode:
+        if old_path is None:
+            assert new_path is not None
+            return DiffNode(DiffStatus.ADDED, None, new, None, new_path)
+        if new_path is None:
+            return DiffNode(DiffStatus.REMOVED, old, None, old_path, None)
+        if strict_equal(old, new):
+            return DiffNode(DiffStatus.UNCHANGED, old, new, old_path, new_path)
+
+        members: tuple[ObjectMember, ...] = ()
+        entries: tuple[ArrayEntry, ...] = ()
+        if isinstance(old, dict) and isinstance(new, dict):
+            members = tuple(self._members(old, new, old_path, new_path))
+        elif isinstance(old, list) and isinstance(new, list):
+            entries = tuple(self._entries(old, new, old_path, new_path))
+        return DiffNode(
+            DiffStatus.MODIFIED, old, new, old_path, new_path, members, entries
         )
-    return tuple(result)
 
+    def _members(
+        self,
+        old: dict[str, JsonValue],
+        new: dict[str, JsonValue],
+        old_path: JsonPath,
+        new_path: JsonPath,
+    ) -> Iterator[ObjectMember]:
+        def removed(key: str) -> ObjectMember:
+            return ObjectMember(key, self.node(old[key], None, (*old_path, key), None))
 
-def _build_array_entries(
-    old: list[JsonValue],
-    new: list[JsonValue],
-    old_path: JsonPath,
-    new_path: JsonPath,
-    match_keys: tuple[str, ...],
-) -> tuple[ArrayEntry, ...]:
-    matches = match_array(old, new, match_keys)
-    by_new = {match.new_index: match for match in matches}
-    by_old = {match.old_index: match for match in matches}
-    anchors: dict[int, list[int]] = {}
-    pending: list[int] = []
-    for old_index in range(len(old)):
-        match = by_old.get(old_index)
-        if match is not None:
-            if pending:
-                anchors[match.new_index] = pending
-                pending = []
-        else:
-            pending.append(old_index)
-    trailing = pending
+        anchors, trailing = _removals(old, new)
+        for key, value in new.items():
+            for gone in anchors.get(key, ()):
+                yield removed(gone)
+            before = (*old_path, key) if key in old else None
+            yield ObjectMember(
+                key, self.node(old.get(key), value, before, (*new_path, key))
+            )
+        for gone in trailing:
+            yield removed(gone)
 
-    result: list[ArrayEntry] = []
-    for new_index, new_value in enumerate(new):
-        for removed_index in anchors.get(new_index, []):
-            result.append(
-                ArrayEntry(
-                    DiffNode(
-                        DiffStatus.REMOVED,
-                        old[removed_index],
-                        None,
-                        (*old_path, removed_index),
-                        None,
-                    ),
-                    old_index=removed_index,
-                    new_index=None,
+    def _entries(
+        self,
+        old: list[JsonValue],
+        new: list[JsonValue],
+        old_path: JsonPath,
+        new_path: JsonPath,
+    ) -> Iterator[ArrayEntry]:
+        def removed(index: int) -> ArrayEntry:
+            return ArrayEntry(
+                self.node(old[index], None, (*old_path, index), None), index, None
+            )
+
+        def added(index: int) -> ArrayEntry:
+            return ArrayEntry(
+                self.node(None, new[index], None, (*new_path, index)), None, index
+            )
+
+        if self.array_mode is ArrayMode.INDEX:
+            for index in range(min(len(old), len(new))):
+                child = self.node(
+                    old[index], new[index], (*old_path, index), (*new_path, index)
                 )
-            )
+                yield ArrayEntry(child, index, index, AlignmentBasis.INDEX)
+            for index in range(len(new), len(old)):
+                yield removed(index)
+            for index in range(len(old), len(new)):
+                yield added(index)
+            return
 
-        match = by_new.get(new_index)
-        if match is None:
-            result.append(
-                ArrayEntry(
-                    DiffNode(
-                        DiffStatus.ADDED,
-                        None,
-                        new_value,
-                        None,
-                        (*new_path, new_index),
-                    ),
-                    old_index=None,
-                    new_index=new_index,
-                )
-            )
-        else:
-            result.append(
-                _build_matched_entry(
-                    old,
-                    new_value,
-                    old_path,
-                    new_path,
-                    match_keys,
-                    match,
-                )
-            )
+        from .matching import match_array
 
-    for removed_index in trailing:
-        result.append(
-            ArrayEntry(
-                DiffNode(
-                    DiffStatus.REMOVED,
-                    old[removed_index],
-                    None,
-                    (*old_path, removed_index),
-                    None,
-                ),
-                old_index=removed_index,
-                new_index=None,
+        # Matches are already in new-document order. Only build an index when
+        # some old entries disappeared and need an anchor.
+        matches = match_array(old, new, self.match_keys)
+        anchors: dict[int, list[int]] = {}
+        trailing: list[int] = []
+        if len(matches) < len(old):
+            anchors, trailing = _removals(
+                range(len(old)), {pair.old_index for pair in matches}
             )
-        )
-    return tuple(result)
-
-
-def _build_matched_entry(
-    old: list[JsonValue],
-    new_value: JsonValue,
-    old_path: JsonPath,
-    new_path: JsonPath,
-    match_keys: tuple[str, ...],
-    match: ArrayMatch,
-) -> ArrayEntry:
-    node = _build_node(
-        old[match.old_index],
-        new_value,
-        (*old_path, match.old_index),
-        (*new_path, match.new_index),
-        match_keys,
-    )
-    return ArrayEntry(
-        node,
-        old_index=match.old_index,
-        new_index=match.new_index,
-        alignment_basis=match.alignment_basis,
-        evidence=match.evidence,
-        moved=match.moved,
-    )
+        cursor = 0
+        for pair in matches:
+            i, j = pair.old_index, pair.new_index
+            for index in range(cursor, j):
+                yield added(index)
+            for index in anchors.get(i, ()):
+                yield removed(index)
+            child = self.node(old[i], new[j], (*old_path, i), (*new_path, j))
+            yield ArrayEntry(
+                child, i, j, pair.alignment_basis, pair.evidence, pair.moved
+            )
+            cursor = j + 1
+        for index in range(cursor, len(new)):
+            yield added(index)
+        for index in trailing:
+            yield removed(index)

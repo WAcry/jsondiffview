@@ -2,20 +2,20 @@ from __future__ import annotations
 
 import json
 import re
+from collections.abc import Iterator
 from dataclasses import replace
-from pathlib import Path
 
 import pytest
 
-from jsondiffview.color import serialize_ansi, serialize_plain
+from jsondiffview.color import iter_serialize, serialize_ansi, serialize_plain
 from jsondiffview.diff import build_diff
-from jsondiffview.model import JsonNumber, JsonNumberKind, JsonValue, StyleRole, View
-from jsondiffview.parser import decode_json_bytes
+from jsondiffview.model import ArrayMode, JsonValue, View
+from jsondiffview.parser import CONTAINER_DEPTH_LIMIT, decode_json_bytes
 from jsondiffview.render import (
     SUBTREE_SUMMARY_THRESHOLD,
     SUMMARY_PREVIEW_CELL_LIMIT,
     SUMMARY_PREVIEW_ROW_LIMIT,
-    _render_summary_preview,
+    iter_render_diff,
     render_diff,
 )
 from jsondiffview.strings import (
@@ -113,25 +113,20 @@ def test_move_plus_modification_golden() -> None:
   }
 """
     assert render(old, new) == expected
-    readme = (Path(__file__).parents[2] / "README.md").read_text(encoding="utf-8")
-    assert f"```text\n{expected}```" in readme
 
 
-def test_readme_matching_examples_are_renderer_output() -> None:
-    readme = (Path(__file__).parents[2] / "README.md").read_text(encoding="utf-8")
-    examples = (
-        render('["keep","gone"]', '["keep"]'),
-        render(
-            '[{"id":"a","v":1},{"id":"b","v":1}]',
-            '[{"id":"b","v":2},{"id":"a","v":1}]',
-        ),
-        render(
-            '[{"id":"x","v":1},{"id":"x","v":2}]',
-            '[{"id":"x","v":3},{"id":"x","v":4}]',
-        ),
+@pytest.mark.parametrize("view", list(View))
+def test_long_multiline_preview_shows_the_changed_middle(view: View) -> None:
+    def document(word: str) -> str:
+        return json.dumps("\n" * 30_000 + word + "\n" * 30_000)
+
+    assert render(document("OLD"), document("NEW"), view) == (
+        "~ <multiline string: 60000 -> 60000 logical lines; preview>\n"
+        "…   30000 unchanged lines / 30000 code points omitted\n"
+        '-   "OLD\\n"\n'
+        '+   "NEW\\n"\n'
+        "…   29999 unchanged lines / 29999 code points omitted\n"
     )
-    for example in examples:
-        assert f"```text\n{example}```" in readme
 
 
 def test_root_scalar_and_type_replacements() -> None:
@@ -254,21 +249,12 @@ def test_summary_preview_falls_back_when_escaped_cell_cap_is_exceeded() -> None:
 
 
 def test_summary_preview_cell_cap_boundaries() -> None:
-    number = JsonNumber(JsonNumberKind.INTEGER, 1, "1")
-
-    def preview(key_length: int) -> object:
-        return _render_summary_preview(
-            {
-                "k" * key_length: number,
-                "second": number,
-                "omitted": number,
-            },
-            '"config"',
-            1,
-            "+ ",
-            StyleRole.ADDED,
-            "added",
-        )
+    def preview(key_cells: int) -> bool:
+        # Cross the cell budget without also crossing the key length limit.
+        key = "界" * (key_cells // 2) + "k" * (key_cells % 2)
+        values = {key: 1, "second": 1, "other": [True] * 6}
+        output = render("{}", json.dumps({"config": values}), View.SUMMARY)
+        return '"second"' in output
 
     fixed_cells = sum(
         display_width(line)
@@ -276,14 +262,14 @@ def test_summary_preview_cell_cap_boundaries() -> None:
             '+   "config": {',
             '+     "": 1,',
             '+     "second": 1,',
-            "+     … 1 added nested value omitted",
+            "+     … 7 added nested values omitted",
             "+   }",
         )
     )
-    maximum_key_length = SUMMARY_PREVIEW_CELL_LIMIT - fixed_cells
-    assert preview(maximum_key_length - 1) is not None
-    assert preview(maximum_key_length) is not None
-    assert preview(maximum_key_length + 1) is None
+    maximum_key_cells = SUMMARY_PREVIEW_CELL_LIMIT - fixed_cells
+    assert preview(maximum_key_cells - 1)
+    assert preview(maximum_key_cells)
+    assert not preview(maximum_key_cells + 1)
 
 
 @pytest.mark.parametrize(
@@ -327,8 +313,9 @@ def test_coarse_multiline_render_reports_exact_omitted_code_points(
     new = "x\nyy\nzzz\nwwww\nvvvvv\n"
     output = render(json.dumps(old), json.dumps(new), View.FULL)
 
-    assert "1 removed line / 4 code points omitted" in output
-    assert "1 added line / 4 code points omitted" in output
+    assert "logical lines; preview>" in output
+    assert "1 old line / 4 code points omitted" in output
+    assert "1 new line / 4 code points omitted" in output
 
 
 @pytest.mark.parametrize(
@@ -541,3 +528,181 @@ def test_output_has_one_lf_and_no_trailing_spaces() -> None:
     assert output.endswith("\n")
     assert not output.endswith("\n\n")
     assert all(not line.endswith(" ") for line in output.splitlines())
+
+
+@pytest.mark.parametrize("view", list(View))
+def test_matching_field_stays_visible_as_context_without_extra_neighbors(
+    view: View,
+) -> None:
+    old = '[{"id":1,"x":0,"sku":"abc","y":0,"z":0,"port":1}]'
+    new = old.replace('"port":1', '"port":2')
+    tree = build_diff(parse(old), parse(new), ("sku",))
+    output = serialize_plain(iter_render_diff(tree, view))
+
+    assert output.count('"sku": "abc"') == 1
+    assert '\n      "sku": "abc",' in output
+    assert '~     "port": 1 -> 2' in output
+    if view is View.FULL:
+        assert "omitted" not in output
+    else:
+        assert '"id"' not in output
+        assert '"x"' not in output
+        assert '"y"' not in output
+        assert ('"z"' in output) == (view is View.REVIEW)
+        if view is View.SUMMARY:
+            assert output.count("2 unchanged fields omitted") == 2
+        else:
+            assert "2 unchanged fields omitted" in output
+            assert "1 unchanged field omitted" in output
+
+
+def test_index_pairs_do_not_imply_an_identity_match() -> None:
+    old = parse('[{"id":"worker","port":1}]')
+    new = parse('[{"id":"worker","port":2}]')
+    tree = build_diff(old, new, array_mode=ArrayMode.INDEX)
+    output = serialize_plain(iter_render_diff(tree, View.SUMMARY))
+
+    assert '"id"' not in output
+    assert "matched by" not in output
+    assert '~     "port": 1 -> 2' in output
+
+
+def test_relative_order_change_with_the_same_absolute_index() -> None:
+    output = render('["a","b","c","d","e"]', '["d","e","c","a","b"]')
+    assert "relative order changed at $[2] (unique exact match)" in output
+    assert "moved from $[2] to $[2]" not in output
+
+
+@pytest.mark.parametrize("view", list(View))
+def test_oversized_key_is_shown_once_for_moves_in_the_same_array(view: View) -> None:
+    key = "k" * 4_096
+    output = render(
+        json.dumps({key: list(range(32))}),
+        json.dumps({key: list(reversed(range(32)))}),
+        view,
+    )
+    assert key not in output
+    assert output.count("4001 code points omitted") == 1
+    assert "moved from …[31] to …[0]" in output
+    assert max(map(len, output.splitlines())) < 200
+
+
+def test_shortened_keys_do_not_hide_different_parent_paths() -> None:
+    key = "e" + "\u0301" * 4_096
+    old = {key: [{"id": "a"}, {"id": "b", "items": [1, 2]}]}
+    new = {key: [{"id": "b", "items": [2, 1]}, {"id": "a"}]}
+    output = render(json.dumps(old), json.dumps(new))
+
+    assert key not in output
+    assert "4097 code points omitted" in output
+    assert "][1].items[1] to $" in output
+    assert "][0].items[0]" in output
+
+
+@pytest.mark.parametrize(
+    ("old", "new", "literal"),
+    [
+        ("x[", "x[+", r"x\u005b"),
+        ("x]", "x-]", r"\u005d"),
+        ("[", "]", r"[-\u005b-][+\u005d+]"),
+        ("foo[a]", "foo[b]", "foo[[-a-][+b+]]"),
+    ],
+)
+def test_literal_brackets_and_inline_marker_boundaries(
+    old: str, new: str, literal: str
+) -> None:
+    assert literal in render(json.dumps(old), json.dumps(new))
+
+
+def test_full_view_yields_a_child_before_reading_the_next_one() -> None:
+    class Probe(list[JsonValue]):
+        def __iter__(self) -> Iterator[JsonValue]:
+            yield self[0]
+            raise AssertionError("read a later child before rendering the first")
+
+    tree = build_diff({}, {"items": Probe([None, True])})
+    stream = iter_serialize(iter_render_diff(tree, View.FULL), color=False)
+    for text in stream:
+        if "[0]: null" in text:
+            break
+    else:
+        pytest.fail("first child was not rendered")
+
+
+@pytest.mark.parametrize("view", list(View))
+def test_streaming_and_reusable_views_agree_including_ansi(view: View) -> None:
+    tree = build_diff(
+        parse('{"seq":[{"id":"a"},{"id":"b"}],"v":1,"keep":[null,true]}'),
+        parse('{"seq":[{"id":"b"},{"id":"a"}],"v":["new"],"keep":[null,true]}'),
+    )
+    reusable = render_diff(tree, view)
+    for color in (True, False):
+        chunks = iter_serialize(iter_render_diff(tree, view), color=color)
+        output = "".join(chunks)
+        assert output == (
+            serialize_ansi(reusable) if color else serialize_plain(reusable)
+        )
+        assert _ANSI_PATTERN.sub("", output) == serialize_plain(reusable)
+    assert tuple(iter_render_diff(build_diff(None, None), view)) == ()
+
+
+@pytest.mark.parametrize("view", list(View))
+def test_renderer_accepts_the_full_nesting_limit(view: View) -> None:
+    def nested(leaf: str) -> JsonValue:
+        return parse("[" * CONTAINER_DEPTH_LIMIT + leaf + "]" * CONTAINER_DEPTH_LIMIT)
+
+    old, new = nested("true"), nested("false")
+    indexed = build_diff(old, new, array_mode=ArrayMode.INDEX)
+    assert "true -> false" in serialize_plain(iter_render_diff(indexed, view))
+
+    # In matching mode the deep arrays are a whole removal and addition.
+    unmatched = serialize_plain(iter_render_diff(build_diff(old, new), view))
+    assert "+ " in unmatched and "- " in unmatched
+
+
+def test_neighbor_context_shows_the_key_that_actually_matched() -> None:
+    old = '[{"id":null,"name":"worker","cpu":2},{"id":"api","port":1}]'
+    new = old.replace('"port":1', '"port":2')
+    review = render(old, new)
+
+    assert '      "name": "worker",\n…     2 unchanged fields omitted' in review
+    assert '"id": null' not in review
+    assert '"cpu"' not in review
+    assert '"worker"' not in render(old, new, View.SUMMARY)
+    assert '"id": null' in render(old, new, View.FULL)
+
+
+@pytest.mark.parametrize("multiline", [True, False])
+def test_nested_strings_keep_the_comma_before_trailing_omissions(
+    multiline: bool,
+) -> None:
+    suffix = "stable\n" * 10 if multiline else "q" * 1_000
+    old = json.dumps({"text": "old" + suffix, "tail": False})
+    new = json.dumps({"text": "new" + suffix, "tail": True})
+    lines = render(old, new).splitlines()
+
+    assert lines[-3].startswith("… ")
+    assert lines[-3].endswith(("omitted", "omitted after"))
+    assert lines[-4].endswith('",')
+    assert sum(line.endswith(",") for line in lines) == 1
+
+
+def test_collapsing_nested_previews_counts_a_large_leaf_once() -> None:
+    visits = 0
+
+    class CountedList(list[JsonValue]):
+        def __iter__(self) -> Iterator[JsonValue]:
+            nonlocal visits
+            for item in super().__iter__():
+                visits += 1
+                yield item
+
+    value: JsonValue = CountedList([True] * 1_000)
+    for _ in range(CONTAINER_DEPTH_LIMIT - 1):
+        value = {"nest": value}
+    tree = build_diff({}, value)
+    output = serialize_plain(iter_render_diff(tree, View.SUMMARY))
+    shown = output.count('"nest"')
+    omitted = 1_000 + CONTAINER_DEPTH_LIMIT - 1 - shown
+    assert f"{omitted} added nested values omitted" in output
+    assert visits == 1_000

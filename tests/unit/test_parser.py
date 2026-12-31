@@ -197,3 +197,23 @@ def test_decoder_recursion_failure_uses_the_depth_diagnostic() -> None:
     document = "[" * 2_000 + "0" + "]" * 2_000
     with pytest.raises(JsonParseError, match=r"fixture\.json: container nesting"):
         parse(document)
+
+
+@pytest.mark.parametrize("document", ["[,]", "[true,,]", '{"a":,}', "{,}"])
+def test_missing_values_are_not_mislabeled_trailing_commas(document: str) -> None:
+    with pytest.raises(JsonParseError) as error:
+        parse(document)
+    assert "trailing commas" not in str(error.value)
+
+
+def test_number_equality_and_fingerprints_use_value_and_category_only() -> None:
+    old = parse('{"values":[1.00,-0,1e-400]}')
+    equal = parse('{"values":[1e0,0,0.1e-399]}')
+    assert old == equal and canonical_fingerprint(old) == canonical_fingerprint(equal)
+    for different in (
+        '{"values":[1,0,1e-400]}',
+        '{"values":[1.0,false,1e-400]}',
+        '{"values":[1.0,0,0.0]}',
+    ):
+        assert not strict_equal(old, parse(different))
+        assert canonical_fingerprint(old) != canonical_fingerprint(parse(different))
