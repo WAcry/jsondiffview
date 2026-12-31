@@ -69,11 +69,11 @@ export function attachEditor(panel, onChange, copy, onFiles) {
     paint.scrollLeft = input.scrollLeft
   }
 
-  // Native scrollbars can occupy part of the textarea. Match its actual
-  // viewport so the caret and painted text stay aligned at both extremes.
+  // Reserve only the native scrollbar space. Let CSS size the layers
+  // together, including fractional column widths and live pane resizing.
   function sizeLayers() {
-    paint.style.width = input.clientWidth + "px"
-    lines.style.height = paint.style.height = input.clientHeight + "px"
+    paint.style.right = (input.offsetWidth - input.clientWidth) + "px"
+    lines.style.bottom = paint.style.bottom = (input.offsetHeight - input.clientHeight) + "px"
     scroll()
   }
   new ResizeObserver(sizeLayers).observe(input)

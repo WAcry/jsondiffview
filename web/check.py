@@ -97,6 +97,13 @@ def exercise(page: Page) -> None:
     assert before.is_visible() and not after.is_visible()
     page.keyboard.press("Escape")
     assert after.is_visible()
+    # At an odd tablet width the two editors share a fractional track.
+    # Rounding the paint layer up to whole pixels makes the page scroll.
+    page.set_viewport_size({"width": 1023, "height": 780})
+    page.evaluate(
+        "new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)))"
+    )
+    assert page.evaluate("document.documentElement.scrollWidth") <= 1023
     page.set_viewport_size({"width": 360, "height": 780})
     page.locator("#clear").click()
     before.fill('{"k":null}')
