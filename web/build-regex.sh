@@ -4,6 +4,7 @@ set -euo pipefail
 export SOURCE_DATE_EPOCH=1767225600
 export PYODIDE_XBUILDENV_PATH="${PYODIDE_XBUILDENV_PATH:-${RUNNER_TEMP:-$PWD/build}/pyodide-xbuildenv}"
 output="${1:-build/wasm}"
+mkdir -p "$output"
 build=(
   uv run --no-project --python 3.14
   --with 'pyodide-build[resolve]==0.39.4'
