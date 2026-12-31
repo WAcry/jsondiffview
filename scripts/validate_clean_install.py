@@ -1,17 +1,22 @@
-"""Install the exact wheel outside the checkout and verify the v3 identity."""
+"""Install the exact wheel outside the checkout and verify the public interfaces."""
 
 from __future__ import annotations
 
 import argparse
+import json
 import os
 import shutil
 import subprocess
 import sys
 import tempfile
+import tomllib
 from pathlib import Path
 
 NAME = "jsondiffview"
-VERSION = "3.1.0"
+ROOT = Path(__file__).resolve().parents[1]
+VERSION = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))[
+    "project"
+]["version"]
 WHEEL_NAME = f"{NAME}-{VERSION}-py3-none-any.whl"
 
 
@@ -136,6 +141,10 @@ import jsondiffview
 assert importlib.metadata.version("jsondiffview") == {version!r}
 assert jsondiffview.__version__ == {version!r}
 assert importlib.util.find_spec("jsondiffview") is not None
+result = jsondiffview.compare("[1]", "[2]", array_mode="index")
+assert not result.equal and result.counts["total"] == 1
+assert next(result.changes())["new_path"] == "/0"
+assert "1 -> 2" in result.render()
 for name in ("jdv", "jsondiff", "jsondiff_review"):
     assert importlib.util.find_spec(name) is None, name
 
@@ -199,6 +208,24 @@ def _validate_entry_points(
         )
         assert b'"value": 1 -> 2' in different.stdout
         assert different.stderr == b""
+        quiet = _run([*prefix, "-q", str(old), str(new)], work, environment, 1)
+        assert quiet.stdout == quiet.stderr == b""
+        schema = _run([*prefix, "--schema"], work, environment, 0)
+        assert json.loads(schema.stdout)["properties"]["schema"]["const"] == (
+            "jsondiffview/v1"
+        )
+        machine = _run(
+            [*prefix, "-f", "json", "--no-values", str(old), str(new)],
+            work,
+            environment,
+            1,
+        )
+        report = json.loads(machine.stdout)
+        assert report["schema"] == "jsondiffview/v1"
+        assert report["counts"]["total"] == 1
+        assert report["changes"][0]["new_path"] == "/value"
+        assert "new" not in report["changes"][0]
+        assert machine.stderr == b""
         error = _run(
             [*prefix, str(invalid), str(new)],
             work,

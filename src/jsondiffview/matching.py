@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 from array import array
+from bisect import bisect_left
 from collections import Counter
 from collections.abc import Sequence
 from dataclasses import dataclass, replace
 from enum import StrEnum
+from itertools import pairwise
 
 from .model import (
     AlignmentBasis,
@@ -42,6 +44,7 @@ class AlignmentStrategy(StrEnum):
     """The exact or conservative path used for duplicate alignment."""
 
     NONE = "none"
+    SUBSEQUENCE_EXACT = "subsequence_exact"
     SPARSE_EXACT = "sparse_exact"
     DENSE_EXACT = "dense_exact"
     RUN_FALLBACK = "run_fallback"
@@ -111,121 +114,105 @@ def match_array_with_stats(
 ) -> tuple[tuple[ArrayMatch, ...], MatchStats]:
     """Run the matcher while returning deterministic work observations."""
 
-    old_fingerprints = [canonical_fingerprint(item) for item in old]
-    new_fingerprints = [canonical_fingerprint(item) for item in new]
-    old_global_counts = Counter(old_fingerprints)
-    new_global_counts = Counter(new_fingerprints)
+    if not old or not new:
+        return (), MatchStats()
+
     unmatched_old = [True] * len(old)
     unmatched_new = [True] * len(new)
-    matches: list[ArrayMatch] = []
+    matches = _match_identities(old, new, match_keys, unmatched_old, unmatched_new)
+    stats = MatchStats()
+    if len(matches) < min(len(old), len(new)):
+        # Identical objects tie on every identity key, so no identity pass
+        # can consume one copy of a repeated value and leave another behind.
+        # Only the remaining entries need full structural fingerprints.
+        repeated = _match_exact(old, new, unmatched_old, unmatched_new, matches)
+        if repeated:
+            aligned = _align_repeats(len(old), len(new), matches, repeated, budgets)
+            stats = aligned.stats
+            matches.extend(
+                ArrayMatch(i, j, AlignmentBasis.DUPLICATE_EXACT_SEQUENCE, None)
+                for i, j in aligned.pairs
+            )
 
+    matches.sort(key=lambda match: match.new_index)
+    if all(a.old_index < b.old_index for a, b in pairwise(matches)):
+        return tuple(matches), stats
+
+    stationary = _stationary_positions(matches)
+    for position, match in enumerate(matches):
+        if position not in stationary:
+            assert match.evidence is not None
+            matches[position] = replace(match, moved=True)
+    return tuple(matches), stats
+
+
+def _match_identities(
+    old: list[JsonValue],
+    new: list[JsonValue],
+    match_keys: tuple[str, ...],
+    unmatched_old: list[bool],
+    unmatched_new: list[bool],
+) -> list[ArrayMatch]:
+    matches: list[ArrayMatch] = []
+    if not match_keys or not any(isinstance(value, dict) for value in old):
+        return matches
     for key_index, key in enumerate(match_keys):
         old_groups = _index_identity(old, unmatched_old, key)
+        if not old_groups:
+            continue
         new_groups = _index_identity(new, unmatched_new, key)
-        candidates: list[tuple[int, int]] = []
-        for old_index in range(len(old)):
-            if not unmatched_old[old_index]:
-                continue
-            fingerprint = _identity_fingerprint(old[old_index], key)
-            if fingerprint is None:
-                continue
-            old_indexes = old_groups.get(fingerprint, ())
-            new_indexes = new_groups.get(fingerprint, ())
-            if len(old_indexes) != 1 or len(new_indexes) != 1:
-                continue
-            new_index = new_indexes[0]
-            if _has_higher_priority_conflict(
-                old[old_index],
-                new[new_index],
-                match_keys[:key_index],
-            ):
-                continue
-            candidates.append((old_index, new_index))
-
-        for old_index, new_index in sorted(candidates):
-            if not unmatched_old[old_index] or not unmatched_new[new_index]:
+        higher_keys = match_keys[:key_index]
+        for fingerprint, old_index in old_groups.items():
+            new_index = new_groups.get(fingerprint)
+            if old_index is None or new_index is None:
                 continue
             old_object = old[old_index]
-            if not isinstance(old_object, dict):
+            assert isinstance(old_object, dict)
+            if higher_keys and _has_higher_priority_conflict(
+                old_object, new[new_index], higher_keys
+            ):
                 continue
             matches.append(
                 ArrayMatch(
-                    old_index=old_index,
-                    new_index=new_index,
-                    alignment_basis=AlignmentBasis.IDENTITY,
-                    evidence=MatchEvidence(
-                        MatchKind.IDENTITY,
-                        key=key,
-                        key_value=old_object[key],
-                    ),
+                    old_index,
+                    new_index,
+                    AlignmentBasis.IDENTITY,
+                    MatchEvidence(MatchKind.IDENTITY, key, old_object[key]),
                 )
             )
             unmatched_old[old_index] = False
             unmatched_new[new_index] = False
+        if len(matches) == min(len(old), len(new)):
+            break
+    return matches
 
-    new_unmatched_by_value = _index_fingerprints(
-        new_fingerprints,
-        unmatched_new,
-    )
-    exact_candidates: list[tuple[int, int]] = []
-    for old_index, fingerprint in enumerate(old_fingerprints):
-        if not unmatched_old[old_index]:
-            continue
-        if old_global_counts[fingerprint] != 1 or new_global_counts[fingerprint] != 1:
-            continue
-        new_indexes = new_unmatched_by_value.get(fingerprint, ())
-        if len(new_indexes) == 1:
-            exact_candidates.append((old_index, new_indexes[0]))
 
-    for old_index, new_index in exact_candidates:
-        if not unmatched_old[old_index] or not unmatched_new[new_index]:
+def _match_exact(
+    old: list[JsonValue],
+    new: list[JsonValue],
+    unmatched_old: list[bool],
+    unmatched_new: list[bool],
+    matches: list[ArrayMatch],
+) -> list[tuple[list[int], list[int]]]:
+    """Pair unique exact values and collect all shared repeated values."""
+
+    old_groups = _index_fingerprints(old, unmatched_old)
+    new_groups = _index_fingerprints(new, unmatched_new)
+    repeated = []
+    exact = MatchEvidence(MatchKind.EXACT)
+    for fingerprint, old_indexes in old_groups.items():
+        new_indexes = new_groups.get(fingerprint)
+        if new_indexes is None:
             continue
-        matches.append(
-            ArrayMatch(
-                old_index=old_index,
-                new_index=new_index,
-                alignment_basis=AlignmentBasis.UNIQUE_EXACT,
-                evidence=MatchEvidence(MatchKind.EXACT),
+        if len(old_indexes) == len(new_indexes) == 1:
+            matches.append(
+                ArrayMatch(
+                    old_indexes[0], new_indexes[0], AlignmentBasis.UNIQUE_EXACT, exact
+                )
             )
-        )
-        unmatched_old[old_index] = False
-        unmatched_new[new_index] = False
-
-    remaining_old = [
-        index for index, is_unmatched in enumerate(unmatched_old) if is_unmatched
-    ]
-    remaining_new = [
-        index for index, is_unmatched in enumerate(unmatched_new) if is_unmatched
-    ]
-    duplicate_result = _align_duplicate_exact(
-        remaining_old,
-        remaining_new,
-        old_fingerprints,
-        new_fingerprints,
-        budgets,
-    )
-    for old_index, new_index in duplicate_result.pairs:
-        matches.append(
-            ArrayMatch(
-                old_index=old_index,
-                new_index=new_index,
-                alignment_basis=AlignmentBasis.DUPLICATE_EXACT_SEQUENCE,
-                evidence=None,
-            )
-        )
-        unmatched_old[old_index] = False
-        unmatched_new[new_index] = False
-
-    matches.sort(key=lambda match: match.new_index)
-    stationary_positions = _stationary_positions(matches)
-    classified = tuple(
-        replace(
-            match,
-            moved=(position not in stationary_positions and match.evidence is not None),
-        )
-        for position, match in enumerate(matches)
-    )
-    return classified, duplicate_result.stats
+        else:
+            repeated.append((old_indexes, new_indexes))
+    return repeated
 
 
 def _is_identity_scalar(value: JsonValue) -> bool:
@@ -245,25 +232,27 @@ def _index_identity(
     values: list[JsonValue],
     available: list[bool],
     key: str,
-) -> dict[Fingerprint, list[int]]:
-    result: dict[Fingerprint, list[int]] = {}
+) -> dict[Fingerprint, int | None]:
+    """Keep the sole index of each identity, or None when ambiguous."""
+
+    result: dict[Fingerprint, int | None] = {}
     for index, value in enumerate(values):
         if not available[index]:
             continue
         fingerprint = _identity_fingerprint(value, key)
         if fingerprint is not None:
-            result.setdefault(fingerprint, []).append(index)
+            result[fingerprint] = None if fingerprint in result else index
     return result
 
 
 def _index_fingerprints(
-    fingerprints: list[Fingerprint],
+    values: list[JsonValue],
     available: list[bool],
 ) -> dict[Fingerprint, list[int]]:
     result: dict[Fingerprint, list[int]] = {}
-    for index, fingerprint in enumerate(fingerprints):
+    for index, value in enumerate(values):
         if available[index]:
-            result.setdefault(fingerprint, []).append(index)
+            result.setdefault(canonical_fingerprint(value), []).append(index)
     return result
 
 
@@ -286,105 +275,174 @@ def _has_higher_priority_conflict(
     return False
 
 
-def _align_duplicate_exact(
-    old_indices: list[int],
-    new_indices: list[int],
-    old_fingerprints: list[Fingerprint],
-    new_fingerprints: list[Fingerprint],
+def _align_repeats(
+    old_count: int,
+    new_count: int,
+    trusted: list[ArrayMatch],
+    repeated: list[tuple[list[int], list[int]]],
     budgets: MatchingBudgets,
 ) -> _AlignmentResult:
-    old_tokens = [old_fingerprints[index] for index in old_indices]
-    new_tokens = [new_fingerprints[index] for index in new_indices]
+    """Choose duplicate occurrences in context, including trusted neighbors.
 
+    A stationary trusted pair saves one move. A stationary repeat saves both
+    a deletion and an insertion. Encode these weights as one vs two tokens
+    for the same bounded LCS engine. Keeping the two tokens identical also
+    lets the fallback coalesce a long run of equal values.
+    """
+
+    old_labels: list[Fingerprint | None] = [None] * old_count
+    new_labels: list[Fingerprint | None] = [None] * new_count
+    for match in trusted:
+        old_labels[match.old_index] = new_labels[match.new_index] = (
+            "trusted",
+            match.old_index,
+        )
+    for old_indexes, new_indexes in repeated:
+        label = ("repeat", old_indexes[0])
+        for i in old_indexes:
+            old_labels[i] = label
+        for j in new_indexes:
+            new_labels[j] = label
+
+    old_tokens, old_offsets = _alignment_tokens(old_labels, bool(trusted))
+    new_tokens, new_offsets = _alignment_tokens(new_labels, bool(trusted))
+    aligned = _align_tokens(old_tokens, new_tokens, budgets)
+    pairs: list[tuple[int, int]] = []
+    for i, j in aligned.pairs:
+        if old_tokens[i][0] != "repeat":
+            continue
+        old_index, new_index = old_offsets[i], new_offsets[j]
+        # Each occurrence has at most two adjacent tokens. Keep its first
+        # match and skip any second match that would reuse either index.
+        if pairs and (pairs[-1][0] == old_index or pairs[-1][1] == new_index):
+            continue
+        pairs.append((old_index, new_index))
+    return _AlignmentResult(tuple(pairs), aligned.stats)
+
+
+def _alignment_tokens(
+    labels: list[Fingerprint | None], weighted: bool
+) -> tuple[list[Fingerprint], list[int]]:
+    tokens: list[Fingerprint] = []
+    offsets: list[int] = []
+    for index, label in enumerate(labels):
+        if label is None:
+            continue
+        tokens.append(label)
+        offsets.append(index)
+        if weighted and label[0] == "repeat":
+            tokens.append(label)
+            offsets.append(index)
+    return tokens, offsets
+
+
+def _align_tokens(
+    old: list[Fingerprint],
+    new: list[Fingerprint],
+    budgets: MatchingBudgets,
+) -> _AlignmentResult:
     prefix = 0
-    common_limit = min(len(old_tokens), len(new_tokens))
-    while prefix < common_limit and old_tokens[prefix] == new_tokens[prefix]:
+    common_limit = min(len(old), len(new))
+    while prefix < common_limit and old[prefix] == new[prefix]:
         prefix += 1
 
-    suffix = 0
-    suffix_limit = common_limit - prefix
+    old_end = len(old)
+    new_end = len(new)
     while (
-        suffix < suffix_limit
-        and old_tokens[len(old_tokens) - 1 - suffix]
-        == new_tokens[len(new_tokens) - 1 - suffix]
+        old_end > prefix and new_end > prefix and old[old_end - 1] == new[new_end - 1]
     ):
-        suffix += 1
+        old_end -= 1
+        new_end -= 1
 
-    pairs = [(old_indices[offset], new_indices[offset]) for offset in range(prefix)]
-    old_end = len(old_tokens) - suffix if suffix else len(old_tokens)
-    new_end = len(new_tokens) - suffix if suffix else len(new_tokens)
-    interior_old = old_tokens[prefix:old_end]
-    interior_new = new_tokens[prefix:new_end]
-
-    if not interior_old or not interior_new:
-        strategy = (
-            AlignmentStrategy.PREFIX_SUFFIX_FALLBACK
-            if pairs or suffix
-            else AlignmentStrategy.NONE
-        )
-        stats = MatchStats(strategy=strategy)
+    pairs = [(i, i) for i in range(prefix)]
+    if old_end > prefix and new_end > prefix:
+        interior = _align_interior(old[prefix:old_end], new[prefix:new_end], budgets)
+        pairs.extend((prefix + i, prefix + j) for i, j in interior.pairs)
+        stats = interior.stats
     else:
-        candidate_count = _candidate_pair_count(
-            interior_old,
-            interior_new,
-            budgets.sparse_pairs,
-        )
-        if candidate_count <= budgets.sparse_pairs:
-            interior_pairs = _sparse_lcs_pairs(interior_old, interior_new)
-            pairs.extend(
-                (old_indices[prefix + old_pos], new_indices[prefix + new_pos])
-                for old_pos, new_pos in interior_pairs
-            )
-            stats = MatchStats(
-                strategy=AlignmentStrategy.SPARSE_EXACT,
-                sparse_candidate_pairs=candidate_count,
-            )
-        else:
-            dense = _bounded_myers_pairs(interior_old, interior_new, budgets)
-            if dense.pairs is not None:
-                pairs.extend(
-                    (old_indices[prefix + old_pos], new_indices[prefix + new_pos])
-                    for old_pos, new_pos in dense.pairs
-                )
-                stats = MatchStats(
-                    strategy=AlignmentStrategy.DENSE_EXACT,
-                    sparse_candidate_pairs=candidate_count,
-                    myers_frontier_states=dense.frontier_states,
-                    myers_equality_comparisons=dense.equality_comparisons,
-                )
-            else:
-                fallback_pairs, run_pair_count, used_runs = _fallback_pairs(
-                    interior_old,
-                    interior_new,
-                    budgets,
-                )
-                pairs.extend(
-                    (old_indices[prefix + old_pos], new_indices[prefix + new_pos])
-                    for old_pos, new_pos in fallback_pairs
-                )
-                stats = MatchStats(
-                    strategy=(
-                        AlignmentStrategy.RUN_FALLBACK
-                        if used_runs
-                        else AlignmentStrategy.PREFIX_SUFFIX_FALLBACK
-                    ),
-                    sparse_candidate_pairs=candidate_count,
-                    myers_frontier_states=dense.frontier_states,
-                    myers_equality_comparisons=dense.equality_comparisons,
-                    fallback_run_pairs=run_pair_count,
-                    exhausted=True,
-                )
-
-    if suffix:
-        pairs.extend(
-            (
-                old_indices[len(old_indices) - suffix + offset],
-                new_indices[len(new_indices) - suffix + offset],
-            )
-            for offset in range(suffix)
-        )
-    pairs.sort()
+        stats = MatchStats(strategy=AlignmentStrategy.PREFIX_SUFFIX_FALLBACK)
+    pairs.extend((old_end + i, new_end + i) for i in range(len(old) - old_end))
     return _AlignmentResult(tuple(pairs), stats)
+
+
+def _subsequence_pairs(
+    old: list[Fingerprint], new: list[Fingerprint]
+) -> tuple[tuple[int, int], ...] | None:
+    """Find a pure insertion or deletion before trying bounded LCS searches."""
+
+    old_is_longer = len(old) > len(new)
+    longer, shorter = (old, new) if old_is_longer else (new, old)
+    if not shorter:
+        return ()
+    selected: list[tuple[int, int]] = []
+    for index, token in enumerate(longer):
+        offset = len(selected)
+        if len(longer) - index < len(shorter) - offset:
+            return None
+        if token == shorter[offset]:
+            selected.append((index, offset) if old_is_longer else (offset, index))
+            if len(selected) == len(shorter):
+                return tuple(selected)
+    return None
+
+
+def _align_interior(
+    old: list[Fingerprint],
+    new: list[Fingerprint],
+    budgets: MatchingBudgets,
+) -> _AlignmentResult:
+    if len(old) != len(new):
+        contained = _subsequence_pairs(old, new)
+        if contained is not None:
+            return _AlignmentResult(
+                contained, MatchStats(strategy=AlignmentStrategy.SUBSEQUENCE_EXACT)
+            )
+
+    candidates = _candidate_pair_count(old, new, budgets.sparse_pairs)
+    can_use_sparse = candidates <= budgets.sparse_pairs
+    linear_work = len(old) + len(new)
+    dense = _DenseResult(None, 0, 0)
+    if not can_use_sparse or candidates > linear_work:
+        # A small rotation of a repetitive array has very few edits but
+        # potentially millions of equal pairs. If the sparse search fits,
+        # spend at most linear work probing Myers before committing to it.
+        probe = budgets
+        if can_use_sparse:
+            probe = replace(
+                budgets,
+                myers_frontier_states=min(budgets.myers_frontier_states, linear_work),
+                myers_equalities=min(budgets.myers_equalities, 2 * linear_work),
+            )
+        dense = _bounded_myers_pairs(old, new, probe)
+    stats = MatchStats(
+        sparse_candidate_pairs=candidates,
+        myers_frontier_states=dense.frontier_states,
+        myers_equality_comparisons=dense.equality_comparisons,
+    )
+    if dense.pairs is not None:
+        return _AlignmentResult(
+            dense.pairs, replace(stats, strategy=AlignmentStrategy.DENSE_EXACT)
+        )
+    if can_use_sparse:
+        return _AlignmentResult(
+            _sparse_lcs_pairs(old, new),
+            replace(stats, strategy=AlignmentStrategy.SPARSE_EXACT),
+        )
+
+    pairs, run_pairs, used_runs = _fallback_pairs(old, new, budgets)
+    return _AlignmentResult(
+        pairs,
+        replace(
+            stats,
+            strategy=(
+                AlignmentStrategy.RUN_FALLBACK
+                if used_runs
+                else AlignmentStrategy.PREFIX_SUFFIX_FALLBACK
+            ),
+            fallback_run_pairs=run_pairs,
+            exhausted=True,
+        ),
+    )
 
 
 def _candidate_pair_count(
@@ -427,24 +485,23 @@ def _sparse_lcs_pairs(
         return ()
 
     lengths = array("I", [0]) * len(candidates)
-    fenwick = array("I", [0]) * (len(new_tokens) + 1)
-    best = 0
+    # Work backwards over old positions. Within one old position the
+    # reversed new ranks decrease, so they can never extend one another.
+    # Tails of increasing subsequences give the exact suffix length for
+    # each candidate in one binary search, without a second update pass.
+    tails: list[int] = []
     for old_index in range(len(old_tokens) - 1, -1, -1):
-        start = starts[old_index]
-        end = starts[old_index + 1]
-        for candidate_index in range(start, end):
-            new_index = candidates[candidate_index]
-            rank = len(new_tokens) - new_index
-            length = 1 + _fenwick_query(fenwick, rank - 1)
-            lengths[candidate_index] = length
-            best = max(best, length)
-        for candidate_index in range(start, end):
-            new_index = candidates[candidate_index]
-            rank = len(new_tokens) - new_index
-            _fenwick_update(fenwick, rank, lengths[candidate_index])
+        for candidate_index in range(starts[old_index], starts[old_index + 1]):
+            rank = len(new_tokens) - candidates[candidate_index]
+            slot = bisect_left(tails, rank)
+            if slot == len(tails):
+                tails.append(rank)
+            else:
+                tails[slot] = rank
+            lengths[candidate_index] = slot + 1
 
     selected: list[tuple[int, int]] = []
-    remaining = best
+    remaining = len(tails)
     last_new = -1
     for old_index in range(len(old_tokens)):
         for candidate_index in range(starts[old_index], starts[old_index + 1]):
@@ -508,7 +565,7 @@ def _bounded_myers_pairs(
                 assert previous is not None
                 advance_old = previous[offset - 1] + 1
                 advance_new = previous[offset]
-                old_index = advance_new if advance_new >= advance_old else advance_old
+                old_index = advance_new if advance_new > advance_old else advance_old
             new_index = old_index - diagonal
 
             while old_index < old_count and new_index < new_count:
@@ -552,7 +609,9 @@ def _backtrack_myers(
         else:
             advance_old_x = previous[offset - 1] + 1
             advance_new_x = previous[offset]
-            advance_new = advance_new_x >= advance_old_x
+            # On ties, remove from old at the end of the path. This keeps
+            # the earlier old occurrence when both rotations are optimal.
+            advance_new = advance_new_x > advance_old_x
 
         previous_diagonal = diagonal + 1 if advance_new else diagonal - 1
         previous_offset = (previous_diagonal + distance - 1) // 2
@@ -616,7 +675,6 @@ def _fallback_pairs(
                 break
             admitted += product
             allowed_tokens.add(token)
-        run_pair_count = min(run_pair_count, budgets.fallback_run_pairs + 1)
 
     old_run_tokens = [run.token for run in old_runs]
     new_run_tokens = [run.token for run in new_runs]
@@ -625,32 +683,28 @@ def _fallback_pairs(
         new_run_tokens,
         allowed_tokens=allowed_tokens,
     )
-    anchors: list[tuple[int, int]] = []
-    for old_run_index, new_run_index in matched_runs:
-        old_run = old_runs[old_run_index]
-        new_run = new_runs[new_run_index]
-        anchors.extend(
-            (old_run.start + offset, new_run.start + offset)
-            for offset in range(min(old_run.length, new_run.length))
-        )
-
     result: list[tuple[int, int]] = []
     previous_old = 0
     previous_new = 0
-    for old_anchor, new_anchor in anchors:
+    for old_run_index, new_run_index in matched_runs:
+        old_run = old_runs[old_run_index]
+        new_run = new_runs[new_run_index]
         result.extend(
             _edge_pairs(
                 old_tokens,
                 new_tokens,
                 previous_old,
-                old_anchor,
+                old_run.start,
                 previous_new,
-                new_anchor,
+                new_run.start,
             )
         )
-        result.append((old_anchor, new_anchor))
-        previous_old = old_anchor + 1
-        previous_new = new_anchor + 1
+        length = min(old_run.length, new_run.length)
+        result.extend(
+            (old_run.start + offset, new_run.start + offset) for offset in range(length)
+        )
+        previous_old = old_run.start + length
+        previous_new = new_run.start + length
     result.extend(
         _edge_pairs(
             old_tokens,
@@ -661,8 +715,39 @@ def _fallback_pairs(
             len(new_tokens),
         )
     )
-    deduplicated = tuple(dict.fromkeys(result))
-    return deduplicated, run_pair_count, bool(anchors)
+    # A single short run can tie a long unchanged middle. Also try aligning
+    # the ends and the first/last run boundaries, even when the run budget
+    # excluded every occurrence of a common token.
+    shifts = [0, len(new_tokens) - len(old_tokens)]
+    if len(old_runs) > 1 and len(new_runs) > 1:
+        shifts.append(new_runs[1].start - old_runs[1].start)
+        shifts.append(new_runs[-1].start - old_runs[-1].start)
+    pairs = _prefer_longer_diagonal(old_tokens, new_tokens, result, shifts)
+    return pairs, run_pair_count, bool(matched_runs)
+
+
+def _prefer_longer_diagonal(
+    old: Sequence[Fingerprint],
+    new: Sequence[Fingerprint],
+    pairs: list[tuple[int, int]],
+    shifts: list[int],
+) -> tuple[tuple[int, int], ...]:
+    """Keep the run alignment on ties. Only materialize a better alternative."""
+
+    best = len(pairs)
+    chosen: tuple[int, range] | None = None
+    for shift in dict.fromkeys(shifts):
+        overlap = range(max(0, -shift), min(len(old), len(new) - shift))
+        if len(overlap) <= best:
+            continue
+        count = sum(old[i] == new[i + shift] for i in overlap)
+        if count > best:
+            chosen = shift, overlap
+            best = count
+    if chosen is None:
+        return tuple(pairs)
+    shift, overlap = chosen
+    return tuple((i, i + shift) for i in overlap if old[i] == new[i + shift])
 
 
 def _runs(tokens: Sequence[Fingerprint]) -> list[_Run]:
@@ -726,7 +811,7 @@ def _stationary_positions(matches: list[ArrayMatch]) -> set[int]:
         position for position, match in enumerate(matches) if match.evidence is None
     ]
     if not anchors:
-        return _lexical_lis_positions([match.old_index for match in matches])
+        return _best_lis_positions(matches)
     for anchor in (*anchors, len(matches)):
         upper_old = matches[anchor].old_index if anchor < len(matches) else None
         candidates = [
@@ -735,10 +820,11 @@ def _stationary_positions(matches: list[ArrayMatch]) -> set[int]:
             if matches[position].old_index > lower_old
             and (upper_old is None or matches[position].old_index < upper_old)
         ]
-        selected = _lexical_lis_positions(
-            [matches[position].old_index for position in candidates]
-        )
-        stationary.update(candidates[position] for position in selected)
+        if candidates:
+            selected = _best_lis_positions(
+                [matches[position] for position in candidates]
+            )
+            stationary.update(candidates[position] for position in selected)
         if upper_old is not None:
             stationary.add(anchor)
             lower_old = upper_old
@@ -746,34 +832,39 @@ def _stationary_positions(matches: list[ArrayMatch]) -> set[int]:
     return stationary
 
 
-def _lexical_lis_positions(old_indexes: list[int]) -> set[int]:
-    """Return a longest increasing subsequence with lexical old-index ties."""
+def _best_lis_positions(matches: list[ArrayMatch]) -> set[int]:
+    """Maximize length, then fixed indexes, then prefer earlier old indexes."""
 
-    if not old_indexes:
-        return set()
-    rank_by_old = {
-        old_index: rank + 1 for rank, old_index in enumerate(sorted(old_indexes))
-    }
-    old_limit = len(old_indexes)
-    fenwick = array("I", [0]) * (old_limit + 1)
-    lis_from = [0] * old_limit
-    for position in range(old_limit - 1, -1, -1):
-        rank = old_limit - rank_by_old[old_indexes[position]] + 1
-        lis_from[position] = 1 + _fenwick_query(fenwick, rank - 1)
-        _fenwick_update(fenwick, rank, lis_from[position])
+    size = len(matches)
+    if size < 2:
+        return set(range(size))
+    old_order = sorted(range(size), key=lambda position: matches[position].old_index)
+    ranks = [0] * size
+    for rank, position in enumerate(reversed(old_order), start=1):
+        ranks[position] = rank
 
-    remaining = max(lis_from)
+    # One extra stationary entry outweighs every possible fixed-index tie.
+    # Prefer keeping an entry in place over reporting a move to itself.
+    unit = size + 1
+    fenwick = array("Q", [0]) * (size + 1)
+    scores = [0] * size
+    for position in range(size - 1, -1, -1):
+        rank = ranks[position]
+        match = matches[position]
+        weight = unit + (match.old_index == match.new_index)
+        scores[position] = weight + _fenwick_query(fenwick, rank - 1)
+        _fenwick_update(fenwick, rank, scores[position])
+
+    remaining = max(scores)
     stationary: set[int] = set()
     last_position = -1
-    for position in sorted(
-        range(old_limit),
-        key=old_indexes.__getitem__,
-    ):
-        if position <= last_position or lis_from[position] < remaining:
+    for position in old_order:
+        if position <= last_position or scores[position] < remaining:
             continue
         stationary.add(position)
         last_position = position
-        remaining -= 1
+        match = matches[position]
+        remaining -= unit + (match.old_index == match.new_index)
         if remaining == 0:
             break
     return stationary

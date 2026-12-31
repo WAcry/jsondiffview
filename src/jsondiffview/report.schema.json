@@ -1,0 +1,152 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "jsondiffview change report v1",
+  "description": "One page of changes in review order. Paths refer to the original documents. A move and edits inside the moved item are separate changes.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema", "equal", "values", "counts", "offset", "omitted", "changes"],
+  "properties": {
+    "schema": {"const": "jsondiffview/v1"},
+    "equal": {"type": "boolean", "description": "True when the full comparison found no changes."},
+    "values": {"type": "boolean", "description": "Include changed values and identity values."},
+    "counts": {
+      "description": "Counts for the full comparison. Each added or removed subtree counts once.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["added", "removed", "modified", "moved", "total"],
+      "properties": {
+        "added": {"$ref": "#/$defs/count"},
+        "removed": {"$ref": "#/$defs/count"},
+        "modified": {"$ref": "#/$defs/count"},
+        "moved": {"$ref": "#/$defs/count"},
+        "total": {"$ref": "#/$defs/count"}
+      }
+    },
+    "offset": {"$ref": "#/$defs/count", "description": "Requested zero-based start of the page."},
+    "omitted": {"$ref": "#/$defs/count", "description": "Number of changes outside this page, including earlier changes."},
+    "changes": {"type": "array", "items": {"$ref": "#/$defs/change"}}
+  },
+  "allOf": [
+    {
+      "if": {"properties": {"equal": {"const": true}}},
+      "then": {
+        "properties": {
+          "counts": {"const": {"added": 0, "removed": 0, "modified": 0, "moved": 0, "total": 0}},
+          "omitted": {"const": 0},
+          "changes": {"maxItems": 0}
+        }
+      },
+      "else": {"properties": {"counts": {"properties": {"total": {"minimum": 1}}}}}
+    },
+    {
+      "if": {"properties": {"values": {"const": true}}},
+      "then": {"properties": {"changes": {"items": {"$ref": "#/$defs/withValues"}}}},
+      "else": {"properties": {"changes": {"items": {"$ref": "#/$defs/withoutValues"}}}}
+    }
+  ],
+  "$defs": {
+    "count": {"type": "integer", "minimum": 0},
+    "pointer": {
+      "description": "RFC 6901 JSON Pointer. The empty string refers to the document root.",
+      "type": "string",
+      "anyOf": [{"const": ""}, {"pattern": "^/(?:[^~]|~[01])*$"}]
+    },
+    "change": {
+      "description": "A missing side has null path and type. A present JSON null has type \"null\". Use the type label to distinguish integers from decimals such as 1.0.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["kind", "old_path", "new_path", "old_type", "new_type"],
+      "properties": {
+        "kind": {"enum": ["added", "removed", "modified", "moved"]},
+        "old_path": true,
+        "new_path": true,
+        "old_type": true,
+        "new_type": true,
+        "old": true,
+        "new": true,
+        "match": true
+      },
+      "allOf": [
+        {
+          "if": {"properties": {"kind": {"const": "added"}}},
+          "then": {"properties": {"old_path": {"type": "null"}, "old_type": {"type": "null"}, "old": false}},
+          "else": {"$ref": "#/$defs/before"}
+        },
+        {
+          "if": {"properties": {"kind": {"const": "removed"}}},
+          "then": {"properties": {"new_path": {"type": "null"}, "new_type": {"type": "null"}, "new": false}},
+          "else": {"$ref": "#/$defs/after"}
+        },
+        {
+          "if": {"properties": {"kind": {"const": "moved"}}},
+          "then": {"$ref": "#/$defs/move"},
+          "else": {"properties": {"match": false}}
+        }
+      ]
+    },
+    "before": {
+      "properties": {"old_path": {"$ref": "#/$defs/pointer"}},
+      "oneOf": [
+        {"properties": {"old_type": {"const": "null"}, "old": {"type": "null"}}},
+        {"properties": {"old_type": {"const": "boolean"}, "old": {"type": "boolean"}}},
+        {"properties": {"old_type": {"const": "integer"}, "old": {"type": "integer"}}},
+        {"properties": {"old_type": {"const": "decimal"}, "old": {"type": "number"}}},
+        {"properties": {"old_type": {"const": "string"}, "old": {"type": "string"}}},
+        {"properties": {"old_type": {"const": "object"}, "old": {"type": "object"}}},
+        {"properties": {"old_type": {"const": "array"}, "old": {"type": "array"}}}
+      ]
+    },
+    "after": {
+      "properties": {"new_path": {"$ref": "#/$defs/pointer"}},
+      "oneOf": [
+        {"properties": {"new_type": {"const": "null"}, "new": {"type": "null"}}},
+        {"properties": {"new_type": {"const": "boolean"}, "new": {"type": "boolean"}}},
+        {"properties": {"new_type": {"const": "integer"}, "new": {"type": "integer"}}},
+        {"properties": {"new_type": {"const": "decimal"}, "new": {"type": "number"}}},
+        {"properties": {"new_type": {"const": "string"}, "new": {"type": "string"}}},
+        {"properties": {"new_type": {"const": "object"}, "new": {"type": "object"}}},
+        {"properties": {"new_type": {"const": "array"}, "new": {"type": "array"}}}
+      ]
+    },
+    "move": {
+      "description": "A change in relative array order. The paths can coincide. A move never repeats the item's contents.",
+      "required": ["match"],
+      "properties": {"old": false, "new": false},
+      "oneOf": [
+        {"properties": {"match": {"const": {"kind": "exact"}}}},
+        {
+          "properties": {
+            "old_type": {"const": "object"},
+            "new_type": {"const": "object"},
+            "match": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["kind", "key"],
+              "properties": {
+                "kind": {"const": "identity"},
+                "key": {"type": "string"},
+                "value": {"type": ["boolean", "number", "string"]}
+              }
+            }
+          }
+        }
+      ]
+    },
+    "withValues": {
+      "oneOf": [
+        {"properties": {"kind": {"const": "added"}}, "required": ["new"]},
+        {"properties": {"kind": {"const": "removed"}}, "required": ["old"]},
+        {"properties": {"kind": {"const": "modified"}}, "required": ["old", "new"]},
+        {
+          "properties": {
+            "kind": {"const": "moved"},
+            "match": {"anyOf": [{"const": {"kind": "exact"}}, {"required": ["value"]}]}
+          }
+        }
+      ]
+    },
+    "withoutValues": {
+      "properties": {"old": false, "new": false, "match": {"properties": {"value": false}}}
+    }
+  }
+}

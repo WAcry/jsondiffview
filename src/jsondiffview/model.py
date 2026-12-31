@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from decimal import Decimal
 from enum import StrEnum
 from typing import TypeAlias
@@ -38,10 +38,12 @@ class JsonNumber:
 
     kind: JsonNumberKind
     value: int | Decimal
-    lexeme: str
+    # Source spelling is presentation data. Nested list and dict equality can
+    # now compare the typed values directly, including 1.0 versus 1.00.
+    lexeme: str = field(compare=False)
 
 
-JsonScalar: TypeAlias = None | bool | str | JsonNumber
+JsonScalar: TypeAlias = bool | str | JsonNumber | None
 JsonValue: TypeAlias = JsonScalar | list["JsonValue"] | dict[str, "JsonValue"]
 JsonPathPart: TypeAlias = str | int
 JsonPath: TypeAlias = tuple[JsonPathPart, ...]
@@ -69,6 +71,14 @@ class AlignmentBasis(StrEnum):
     IDENTITY = "identity"
     UNIQUE_EXACT = "unique_exact"
     DUPLICATE_EXACT_SEQUENCE = "duplicate_exact_sequence"
+    INDEX = "index"
+
+
+class ArrayMode(StrEnum):
+    """Choose how corresponding array entries are identified."""
+
+    MATCH = "match"
+    INDEX = "index"
 
 
 @dataclass(frozen=True, slots=True)

@@ -1,42 +1,41 @@
-# Migrating from jsondiffview 2.1.2 to 3.0.0
+# Upgrading to jsondiffview 4
 
-Version 3 is an intentional hard break. The `jsondiffview` distribution and
-`jdv` command keep their names, but the Python package, module entry point,
-views, matching behavior, and review grammar changed.
+The command is still `jdv`. The package and module are still `jsondiffview`.
+Python 3.11 or later is required.
 
-| v2.1.2 | v3.0.0 |
+## From 3.x
+
+**Check your use of `--quiet`.** In v3, `-q` suppressed the message on equal
+inputs and still printed differences. In v4 it skips the review entirely.
+Use it when you only need an exit status. Errors still go to stderr.
+
+| Task | Command |
 | --- | --- |
-| Distribution `jsondiffview` | unchanged |
-| Command `jdv` | unchanged |
-| Import package `jdv` | `jsondiffview` |
-| `python -m jdv` | `python -m jsondiffview` |
-| Default view `compact` | default view `review` |
-| `--view compact` | `--view summary` |
-| `--view focus` | `--view review` |
-| `--view full` | unchanged |
-| v2 annotated output | v3 explicit two-column grammar |
+| Read differences | `jdv before.json after.json` |
+| Check equality without printing a review | `jdv -q before.json after.json` |
+| Get a report even on equality | `jdv -f json before.json after.json` |
+| Get just the changed paths | `jdv -f paths before.json after.json` |
 
-There are no runtime aliases or deprecation shims. In particular,
-`python -m jdv`, `compact`, and `focus` are rejected rather than translated.
-The v3 output is not byte-compatible with v2, and review text remains a
-human-facing format rather than stable machine output. Automation should use
-the stream and status contract:
+To keep a v3-style stream in a script, capture stdout from the default
+command and handle stderr on exit code `2`. Both `0` (equal) and `1`
+(different) mean the comparison succeeded.
 
-- `0`: equal; stdout is empty
-- `1`: different; the review is on stdout
-- `2`: usage, input, parse, or output error; the diagnostic is on stderr
+### Saved output
 
-Array matching now separates safe duplicate-value alignment from evidence
-strong enough to report identity or movement. String output uses grapheme-safe
-segmentation, display-cell-bounded excerpts, adaptive single-line
-classification, and bounded multiline pairing. Existing output snapshots
-should therefore be reviewed and regenerated.
+Refresh human review snapshots. Array alignment now considers repeated
+values alongside identifiable items. It can choose a different move or
+avoid reporting moves caused by a deletion. Modified records keep their
+identity field visible. Long keys, invisible characters and long strings
+have clearer excerpts.
 
-Python 3.11 and newer remain supported; the 3.0.0 quality matrix covers
-CPython 3.11 through 3.14. Imports of v2 internals were never a supported public
-Python API and are not carried forward.
+For automation, switch to `-f json` and check `schema == "jsondiffview/v1"`.
+`jdv --schema` prints the bundled schema. In Python use
+`from jsondiffview import compare, InputError`. See the
+[examples and report contract](https://github.com/WAcry/jsondiffview/tree/main/playground).
 
-Version 3 publication is a separate guarded operation over the exact validated
-GitHub Release archives. Until that operation completes, a generic
-package-index install may still resolve the public 2.1.2 release. Build and
-install the local wheel when testing this migration before publication.
+## From 2.x
+
+Use `python -m jsondiffview` in place of `python -m jdv`. Replace
+`--view compact` with `--view summary` and `--view focus` with
+`--view review`. The default is `review`. The `full` view is still available.
+The import package changed from `jdv` to `jsondiffview` in v3.

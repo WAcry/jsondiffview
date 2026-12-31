@@ -1,0 +1,8 @@
+{
+  "services": [
+    { "id": "api", "port": 8080 },
+    { "id": "worker", "port": 9000 }
+  ],
+  "message": "Deploy to staging",
+  "debug": true
+}

@@ -127,6 +127,7 @@ def test_constrained_backbone_matches_an_exhaustive_independent_oracle() -> None
                     ),
                     key=lambda positions: (
                         -len(positions),
+                        -sum(old_indexes[p] == p for p in positions),
                         tuple(old_indexes[p] for p in positions),
                     ),
                 )
